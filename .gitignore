@@ -1,0 +1,10 @@
+# Runtime state from ~/.claude-local -- never commit
+sessions/
+shell-snapshots/
+session-env/
+projects/
+backups/
+history.jsonl
+.claude.json
+.last-cleanup
+.DS_Store

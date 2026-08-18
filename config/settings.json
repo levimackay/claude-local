@@ -1,0 +1,17 @@
+{
+  "includeCoAuthoredBy": false,
+  "permissions": {
+    "allow": [
+      "Bash(python3:*)",
+      "Bash(node:*)",
+      "Bash(ls:*)",
+      "Bash(cat:*)",
+      "Bash(grep:*)",
+      "Bash(rg:*)"
+    ],
+    "defaultMode": "acceptEdits"
+  },
+  "enabledPlugins": {},
+  "theme": "dark-daltonized",
+  "effortLevel": "low"
+}

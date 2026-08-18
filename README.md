@@ -77,3 +77,5 @@ verify) completed correctly in 57 seconds.
     curl -X DELETE http://100.68.16.117:11434/api/delete -d '{"model":"gpt-oss-cc:20b"}'
 
 Removing these has no effect on the normal `claude` command.
+
+**Last updated:** 2026-08-18 08:59 MDT

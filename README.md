@@ -79,3 +79,4 @@ verify) completed correctly in 57 seconds.
 Removing these has no effect on the normal `claude` command.
 
 **Last updated:** 2026-08-18 08:59 MDT
+

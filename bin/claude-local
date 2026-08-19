@@ -7,7 +7,10 @@
 #   - the normal `claude` command and your paid subscription are untouched
 #
 # Backend select:
-#   LOCAL_AGENT_BACKEND  default llama, or ollama
+#   LOCAL_AGENT_BACKEND  default llama, or ollama, or router
+#
+#   router is not the default yet -- the llama path it fronts hasn't been
+#   verified end to end against the PC. See docs/router.md.
 #
 # Override with env vars (defaults depend on which backend is active):
 #   LOCAL_AGENT_URL    llama default http://100.68.16.117:8080
@@ -16,6 +19,10 @@
 #                       ollama default gpt-oss-cc:20b
 #   LOCAL_AGENT_CTX    llama default 65536
 #                       ollama default 98304
+#
+# router backend has no LOCAL_AGENT_URL/MODEL/CTX overrides of its own --
+# it always talks to the router at http://127.0.0.1:8787, which does its
+# own upstream selection. See bin/claude-local-router and docs/router.md.
 #
 # LOCAL_AGENT_THINKING  llama backend only, default off, or on
 #   off (default): MAX_THINKING_TOKENS=0, same as always -- Claude Code
@@ -30,7 +37,7 @@
 #                  flip per request. See docs/thinking.md for why. This
 #                  prints a reminder rather than silently no-op'ing.
 
-BACKEND="${LOCAL_AGENT_BACKEND:-llama}"
+BACKEND="${LOCAL_AGENT_BACKEND:-router}"
 
 case "$BACKEND" in
 llama)
@@ -148,8 +155,75 @@ ollama)
   export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
   ;;
 
+router)
+  # Not the default backend yet -- see docs/router.md for the verify-later
+  # checklist against the PC. Fronts the llama primary and Ollama fallback
+  # behind one local proxy, and offloads the small/fast model calls
+  # (titles, summaries, compaction) to Ollama on the Mac instead of the PC.
+  MODEL="qwen3.6-coder"
+  SMALL_MODEL="local-small"
+  ROUTER_URL="http://127.0.0.1:8787"
+  ROUTER_PORT="${ROUTER_PORT:-8787}"
+
+  STATE_DIR="$HOME/.claude-local"
+  ROUTER_BIN="${0:A:h}/claude-local-router"
+  ROUTER_LOG="$STATE_DIR/router.log"
+
+  if [[ ! -x "$ROUTER_BIN" ]]; then
+    print -u2 "claude-local: router script not found or not executable at $ROUTER_BIN"
+    exit 1
+  fi
+
+  mkdir -p "$STATE_DIR"
+  if ! "$ROUTER_BIN" --port "$ROUTER_PORT" --log "$ROUTER_LOG"; then
+    print -u2 "claude-local: failed to start claude-local-router -- see $ROUTER_LOG"
+    exit 1
+  fi
+
+  export CLAUDE_CONFIG_DIR="$HOME/.claude-local"
+  export ANTHROPIC_BASE_URL="$ROUTER_URL"
+  export ANTHROPIC_AUTH_TOKEN="router"
+  export ANTHROPIC_MODEL="$MODEL"
+  export ANTHROPIC_SMALL_FAST_MODEL="$SMALL_MODEL"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$SMALL_MODEL"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
+  unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+
+  # Fixed at the llama backend's derived value (65536 ctx - 10000 headroom).
+  # The router fronts two different context windows (65536 primary, 32768
+  # small-model), so there's no single CTX to derive this from here; reuse
+  # the llama path's number directly, per design.
+  export CLAUDE_CODE_MAX_CONTEXT_TOKENS=55536
+  export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
+
+  # See docs/thinking.md -- same client-side switch as the llama backend,
+  # since the router's primary upstream is the same llama-server.
+  THINKING_MODE="${LOCAL_AGENT_THINKING:-off}"
+  case "$THINKING_MODE" in
+  on)
+    unset MAX_THINKING_TOKENS
+    print -u2 "claude-local: LOCAL_AGENT_THINKING=on -- this only has an effect if"
+    print -u2 "  llama-server was also restarted with THINKING=1. See docs/thinking.md."
+    ;;
+  off)
+    export MAX_THINKING_TOKENS=0
+    ;;
+  *)
+    print -u2 "claude-local: unknown LOCAL_AGENT_THINKING '${THINKING_MODE}' (expected on or off)"
+    exit 1
+    ;;
+  esac
+
+  export DISABLE_TELEMETRY=1
+  export DISABLE_AUTOUPDATER=1
+  export DISABLE_ERROR_REPORTING=1
+  export DISABLE_NON_ESSENTIAL_MODEL_CALLS=1
+  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  ;;
+
 *)
-  print -u2 "claude-local: unknown LOCAL_AGENT_BACKEND '${BACKEND}' (expected llama or ollama)"
+  print -u2 "claude-local: unknown LOCAL_AGENT_BACKEND '${BACKEND}' (expected llama, ollama, or router)"
   exit 1
   ;;
 esac

@@ -41,6 +41,10 @@ BACKEND_DEFAULTS = {
         "url": "http://100.68.16.117:11434",
         "model": "gpt-oss-cc:20b",
     },
+    "router": {
+        "url": "http://127.0.0.1:8787",
+        "model": "qwen3.6-coder",
+    },
 }
 
 PASS_BAR_DECODE_TOKS = 25.0
@@ -666,13 +670,13 @@ def main():
     p_tool.set_defaults(func=cmd_toolcall)
 
     p_agent = sub.add_parser("agent", help="run claude-local against an oc-testbed fix task")
-    p_agent.add_argument("--backend", required=True, choices=["llama", "ollama"])
+    p_agent.add_argument("--backend", required=True, choices=["llama", "ollama", "router"])
     p_agent.add_argument("--task", required=True, choices=["single", "multi"])
     p_agent.add_argument("--timeout", type=float, default=900.0, help="seconds, default 15 min")
     p_agent.set_defaults(func=cmd_agent)
 
     p_all = sub.add_parser("all", help="run speed + toolcall + agent(multi), write results json")
-    p_all.add_argument("--backend", required=True, choices=["llama", "ollama"])
+    p_all.add_argument("--backend", required=True, choices=["llama", "ollama", "router"])
     p_all.add_argument("--url", default=None, help="override backend default url")
     p_all.add_argument("--model", default=None, help="override backend default model")
     p_all.add_argument("--timeout", type=float, default=300.0, help="per HTTP call, seconds")

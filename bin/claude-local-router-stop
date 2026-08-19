@@ -1,0 +1,34 @@
+#!/usr/bin/env zsh
+# Stop the background claude-local-router process, if one is running.
+# Reads the pidfile claude-local-router writes on daemon start.
+
+set -euo pipefail
+
+STATE_DIR="$HOME/.claude-local"
+PIDFILE="$STATE_DIR/router.pid"
+
+if [[ ! -f "$PIDFILE" ]]; then
+  print -u2 "claude-local-router-stop: no pidfile at $PIDFILE, nothing to do"
+  exit 0
+fi
+
+PID="$(cat "$PIDFILE")"
+
+if [[ -z "$PID" ]] || ! kill -0 "$PID" 2>/dev/null; then
+  print -u2 "claude-local-router-stop: pid ${PID:-?} not running, removing stale pidfile"
+  rm -f "$PIDFILE"
+  exit 0
+fi
+
+kill "$PID"
+for _ in $(seq 1 20); do
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 0.2
+done
+if kill -0 "$PID" 2>/dev/null; then
+  print -u2 "claude-local-router-stop: pid $PID did not exit, sending SIGKILL"
+  kill -9 "$PID" 2>/dev/null || true
+fi
+
+rm -f "$PIDFILE"
+echo "claude-local-router-stop: stopped (pid $PID)"

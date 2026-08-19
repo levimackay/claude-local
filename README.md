@@ -8,7 +8,8 @@ kill the session) is set up and documented in `docs/mobile.md`. Run
 `claude-local-mobile-setup` for the manual steps and current state.
 
     claude        -> Anthropic, paid subscription   (untouched)
-    claude-local  -> http://100.68.16.117:8080      llama-server, Qwen3.6-35B-A3B (default)
+    claude-local  -> 127.0.0.1:8787 router -> http://100.68.16.117:8080
+                                                     llama-server, Qwen3.6-35B-A3B (default)
     LOCAL_AGENT_BACKEND=ollama claude-local
                   -> http://100.68.16.117:11434     Ollama, gpt-oss-cc:20b (fallback)
 
@@ -118,9 +119,9 @@ fit in VRAM.
 `claude-local` now supports three inference backends, chosen with
 `LOCAL_AGENT_BACKEND`:
 
-    claude-local                              -> llama-server (default)
+    claude-local                              -> router (default since 2026-08-19)
+    LOCAL_AGENT_BACKEND=llama claude-local    -> llama-server directly, no proxy
     LOCAL_AGENT_BACKEND=ollama claude-local   -> Ollama, same as before
-    LOCAL_AGENT_BACKEND=router claude-local   -> local proxy, not default yet
 
 `LOCAL_AGENT_URL`, `LOCAL_AGENT_MODEL`, and `LOCAL_AGENT_CTX` override the
 defaults for whichever backend is active. The llama backend defaults to
@@ -133,9 +134,14 @@ recreate; it just talks to whatever `llama-server` has loaded.
 
 The router backend runs a small local reverse proxy that offloads Claude
 Code's small/fast model calls (titles, summaries, compaction) to Ollama on
-the Mac instead of the PC, and falls back from llama-server to Ollama
-automatically if the PC's primary backend goes down. See `docs/router.md`
-for how it works and the checklist for verifying it against the PC.
+the Mac instead of the PC, falls back from llama-server to Ollama
+automatically if the PC's primary backend goes down, and turns Claude
+Code's `/effort` level into an actual bounded thinking budget for
+llama-server, which has no way to do that with what Claude Code sends it
+directly. It is the default: verified live on 2026-08-19, the two-module
+agent task passes through it in 74 s, `/effort high` produces a visible
+capped thinking block and `/effort low` none, and if the Mac's Ollama is not
+running the small calls simply go to the big model. See `docs/router.md`.
 
 ## llama-server on the PC
 

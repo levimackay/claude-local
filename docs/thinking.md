@@ -186,20 +186,70 @@ Anthropic schema); a `text` block follows. In streaming mode, a
 
 ## Design
 
-**Preferred (not available today):** per-request control via Claude
-Code's `/effort`, so a user could dial thinking up/down without
-touching the server. Ruled out by facts 2 and 3: llama-server has no
-code path that reads `output_config.effort`, and the one Anthropic field
-it does honor (`thinking.budget_tokens`) can only cap thinking the
-server's launch-time template default already allows -- it cannot turn
-thinking on. There is no server flag that would fix this on the client
-side; it would require patching `tools/server/server-chat.cpp` to also
-promote `thinking.type == "enabled"` into
-`chat_template_kwargs.enable_thinking = "true"`, which is a server-side
-change out of scope here (flagged below).
+**Update, 2026-08-19: per-request control is now available, through the
+router, not a server patch.** The idea flagged as out of scope below
+(patching `tools/server/server-chat.cpp` to promote `thinking.type ==
+"enabled"` into `chat_template_kwargs.enable_thinking = "true"`) turned
+out to be doable without touching the vendored llama.cpp at all --
+`bin/claude-local-router` does the same translation one layer up, at the
+proxy, before the request ever reaches `llama-server`.
 
-**Actual design: a launcher-level on/off switch that requires a server
-restart.**
+Two things confirmed live that day, with Claude Code 2.1.235, changed the
+picture from what fact 4 above assumed:
+
+- Claude Code no longer omits the `thinking` field against a third-party
+  base_url. Every `/v1/messages` request now carries
+  `thinking:{type:"adaptive",display:"omitted"}`, plus
+  `output_config:{effort:"low"|"medium"|"high"|"max"}` (set by `/effort`,
+  the `effortLevel` setting, or `CLAUDE_CODE_EFFORT_LEVEL`) and an
+  `anthropic-beta` header listing `effort-2025-11-24`.
+- llama-server understands neither of those on its own. `"adaptive"`
+  isn't a thinking type it recognizes, and there is still no code path
+  for `output_config` (fact 3 still holds). Left alone, with the
+  server's template thinking OFF, that combination just answers with no
+  thinking at all no matter what effort was requested -- correct for
+  effort=low, wrong for medium/high/max.
+
+So the router reads `output_config.effort` on the primary (llama) route
+only and, for medium/high/max, replaces the adaptive `thinking` object
+with an explicit one and adds the `chat_template_kwargs` override that
+fact 2 already identified as the real switch:
+
+    thinking                              -> {"type": "enabled", "budget_tokens": N}
+    chat_template_kwargs.enable_thinking  -> true
+
+    effort=low or absent   -> body left unchanged, no thinking
+    effort=medium          -> N = 2048   (ROUTER_THINKING_MEDIUM)
+    effort=high             -> N = 6144   (ROUTER_THINKING_HIGH)
+    effort=max                -> N = 12288  (ROUTER_THINKING_MAX)
+    ROUTER_EFFORT_THINKING=0 disables the mapping entirely
+
+Verified live against the PC (build b10502, template thinking still OFF)
+on 2026-08-19: a direct request with `budget_tokens=2048` produced a
+capped thinking block followed by clean text (684 output tokens);
+`budget_tokens=1` produced no thinking block at all. End to end through a
+real `claude-local -p` call routed through the router, the bat-and-ball
+riddle came back correct both ways -- `CLAUDE_CODE_EFFORT_LEVEL=low` in 5
+output tokens with no thinking, `CLAUDE_CODE_EFFORT_LEVEL=high` in 93
+output tokens with a visible capped thinking block.
+
+This only applies to the router's primary route. The small-model route
+(Mac Ollama) and the fallback route (PC Ollama, `gpt-oss-cc:20b`) are
+left alone -- gpt-oss has its own, different reasoning-effort handling
+and is out of scope here. Full mechanism, env vars, and the request log
+format are in `docs/router.md`.
+
+It does not remove the plain `llama` backend's limitation, though.
+`bin/claude-local` with no router in front still talks to `llama-server`
+directly, and Claude Code still never sends a concrete `budget_tokens` of
+its own to a third-party URL, only the `adaptive` object. Without a proxy
+in the middle to translate that, the plain llama backend still needs the
+launcher-level on/off switch below, which requires a server restart to
+change.
+
+**The launcher-level on/off switch (plain `llama` backend, no router in
+front) -- still the only option without the router, and still requires a
+server restart to change:**
 
 - `LOCAL_AGENT_THINKING` env var on `bin/claude-local`, values `on` /
   `off` (default `off`, matching today's behavior).

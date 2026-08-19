@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""claude-local-router: an Anthropic Messages API reverse proxy that routes
+by request model name.
+
+Two jobs:
+
+1. Small-model offload. Claude Code calls a "small fast model" for titles,
+   summaries and compaction on every turn, not just the main model. Left
+   alone that call goes to the same PC model as the main turn, which wastes
+   PC time and blocks the main turn behind it. Any request whose body has
+   `"model": "local-small"` (or ROUTER_SMALL_MODEL) gets rewritten and sent
+   to Ollama on the Mac instead; everything else goes to the PC unchanged.
+
+2. Health-aware fallback. If the primary PC backend (llama-server) is down,
+   requests fall back to the secondary PC backend (Ollama) automatically,
+   with a model-name rewrite. If both are down, the client gets a 503 with
+   a message that says exactly what to do, instead of a hung connection.
+
+No Anthropic API calls, no OAuth, nothing routed to api.anthropic.com --
+this proxies to local/Tailscale endpoints only, listed below.
+
+Usage:
+    claude-local-router                 daemonize, write ~/.claude-local/router.pid
+    claude-local-router --once          run in the foreground (tests, debugging)
+    claude-local-router --port 8787     listen port (default 8787, or $ROUTER_PORT)
+    claude-local-router --log FILE      log file path (daemon mode default:
+                                         ~/.claude-local/router.log)
+
+Stop the daemon with claude-local-router-stop.
+
+Environment:
+    ROUTER_PORT                 listen port, default 8787
+    ROUTER_SMALL_MODEL          model name that triggers small-model routing,
+                                 default local-small
+    ROUTER_SMALL_UPSTREAM       where small-model requests go,
+                                 default http://127.0.0.1:11434 (Mac Ollama)
+    ROUTER_SMALL_UPSTREAM_MODEL the real Ollama tag to rewrite "model" to,
+                                 default local-small (the derived model
+                                 created for this project -- see docs/router.md)
+    ROUTER_PRIMARY              primary upstream, default http://100.68.16.117:8080
+                                 (llama-server on the gaming PC)
+    ROUTER_FALLBACK             fallback upstream, default http://100.68.16.117:11434
+                                 (Ollama on the gaming PC)
+    ROUTER_FALLBACK_MODEL       model name to rewrite to on the fallback route,
+                                 default gpt-oss-cc:20b
+
+See docs/router.md for the full design and the request flow.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+# --------------------------------------------------------------------------
+# config
+# --------------------------------------------------------------------------
+
+def _env(name, default):
+    return os.environ.get(name, default)
+
+
+PORT = int(_env("ROUTER_PORT", "8787"))
+SMALL_MODEL = _env("ROUTER_SMALL_MODEL", "local-small")
+SMALL_UPSTREAM = _env("ROUTER_SMALL_UPSTREAM", "http://127.0.0.1:11434")
+SMALL_UPSTREAM_MODEL = _env("ROUTER_SMALL_UPSTREAM_MODEL", "local-small")
+PRIMARY = _env("ROUTER_PRIMARY", "http://100.68.16.117:8080")
+PRIMARY_MODEL = _env("ROUTER_PRIMARY_MODEL", "qwen3.6-coder")
+FALLBACK = _env("ROUTER_FALLBACK", "http://100.68.16.117:11434")
+FALLBACK_MODEL = _env("ROUTER_FALLBACK_MODEL", "gpt-oss-cc:20b")
+
+# Effort-to-thinking-budget mapping, primary (llama) route only. Claude Code
+# 2.1.235 sends "thinking": {"type":"adaptive","display":"omitted"} and
+# "output_config": {"effort": ...} on every /v1/messages request, but it
+# never sends a concrete budget_tokens to a third-party base_url, and
+# llama-server does not understand "adaptive" at all. This is the only
+# place the effort knob can live for this backend. See docs/thinking.md.
+EFFORT_THINKING_ENABLED = _env("ROUTER_EFFORT_THINKING", "1") != "0"
+THINKING_BUDGET_MEDIUM = int(_env("ROUTER_THINKING_MEDIUM", "2048"))
+THINKING_BUDGET_HIGH = int(_env("ROUTER_THINKING_HIGH", "6144"))
+THINKING_BUDGET_MAX = int(_env("ROUTER_THINKING_MAX", "12288"))
+EFFORT_BUDGETS = {
+    "medium": THINKING_BUDGET_MEDIUM,
+    "high": THINKING_BUDGET_HIGH,
+    "max": THINKING_BUDGET_MAX,
+}
+
+# llama-server exposes /health; Ollama does not (404s) but does answer
+# /api/version. The fallback upstream is always Ollama-shaped, so it is
+# checked with the Ollama-style path regardless of which host it points at.
+PRIMARY_HEALTH_PATH = "/health"
+FALLBACK_HEALTH_PATH = "/api/version"
+SMALL_HEALTH_PATH = "/api/version"
+HEALTH_TTL_S = 15.0
+
+STATE_DIR = Path.home() / ".claude-local"
+PIDFILE = STATE_DIR / "router.pid"
+DEFAULT_LOG = STATE_DIR / "router.log"
+
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "content-length",
+}
+
+UNAVAILABLE_MESSAGE = (
+    "claude-local-router: no upstream reachable. Primary (llama-server) and "
+    "fallback (Ollama) are both down. On the PC, run llama-resume.cmd to "
+    "restart llama-server. Or switch backends on the Mac: "
+    "LOCAL_AGENT_BACKEND=ollama claude-local"
+)
+
+# --------------------------------------------------------------------------
+# logging -- one line per request to stderr, optionally tee'd to a file
+# --------------------------------------------------------------------------
+
+_log_lock = threading.Lock()
+_log_state = {"stream": sys.stderr}
+
+
+def set_log_stream(stream):
+    _log_state["stream"] = stream
+
+
+def log(line):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    with _log_lock:
+        stream = _log_state["stream"]
+        print(f"{ts} {line}", file=stream, flush=True)
+
+
+# --------------------------------------------------------------------------
+# upstream health, cached 15s per (url, path), with one WARN line per
+# transition of the overall routing state (primary / fallback / down)
+# --------------------------------------------------------------------------
+
+_health_cache = {}
+_health_lock = threading.Lock()
+_state_lock = threading.Lock()
+# Starts "primary" (optimistic default) so that if the very first request
+# ever handled has to fall back or fails entirely, that already counts as
+# a transition and gets logged -- not just the second and later ones.
+_last_state = {"value": "primary"}
+
+
+def _check_upstream(url, path, timeout=3.0):
+    try:
+        parsed = urllib.parse.urlparse(url)
+        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        conn = conn_cls(parsed.hostname, port, timeout=timeout)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status == 200
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def is_healthy(url, path):
+    key = (url, path)
+    now = time.monotonic()
+    with _health_lock:
+        cached = _health_cache.get(key)
+        if cached is not None and (now - cached[0]) < HEALTH_TTL_S:
+            return cached[1]
+    healthy = _check_upstream(url, path)
+    with _health_lock:
+        _health_cache[key] = (now, healthy)
+    return healthy
+
+
+def note_state(state):
+    """Log a single WARN line when the overall routing state actually
+    changes (primary -> fallback -> down and back). Silent on repeated
+    identical states."""
+    with _state_lock:
+        prev = _last_state["value"]
+        _last_state["value"] = state
+    if prev != state:
+        log(f"WARN route state change: {prev} -> {state}")
+
+
+# --------------------------------------------------------------------------
+# routing decision
+# --------------------------------------------------------------------------
+
+class Route:
+    def __init__(self, kind, url, model_override):
+        self.kind = kind  # "small" | "primary" | "fallback" | "down"
+        self.url = url
+        self.model_override = model_override
+
+
+def decide_route(model_name):
+    wants_small = model_name is not None and model_name == SMALL_MODEL
+    if wants_small:
+        if is_healthy(SMALL_UPSTREAM, SMALL_HEALTH_PATH):
+            return Route("small", SMALL_UPSTREAM, SMALL_UPSTREAM_MODEL)
+        # Mac Ollama is not running: the small call still has to be answered,
+        # so it goes to the big model instead of failing the turn.
+    if is_healthy(PRIMARY, PRIMARY_HEALTH_PATH):
+        note_state("primary")
+        return Route("primary", PRIMARY, PRIMARY_MODEL if wants_small else None)
+    if is_healthy(FALLBACK, FALLBACK_HEALTH_PATH):
+        note_state("fallback")
+        return Route("fallback", FALLBACK, FALLBACK_MODEL)
+    note_state("down")
+    return Route("down", None, None)
+
+
+# --------------------------------------------------------------------------
+# effort -> thinking budget, primary route only
+#
+# llama-server (build b10502, template thinking OFF) ignores an "adaptive"
+# thinking type outright and just answers with no thinking, which is what
+# effort=low should do anyway. To get bounded thinking out of it for
+# medium/high/max, the request needs BOTH chat_template_kwargs.enable_thinking
+# set true (the launch-time default is false; a per-request override is the
+# only way to flip it without restarting the server) AND an explicit
+# thinking:{type:enabled,budget_tokens:N} object, since "adaptive" alone
+# means nothing to this server. Verified live 2026-08-19: N=2048 produced a
+# capped thinking block followed by clean text (684 output tokens); N=1
+# produced no thinking block at all.
+# --------------------------------------------------------------------------
+
+def apply_effort_thinking(parsed_json):
+    """Mutates parsed_json in place for medium/high/max effort. Returns
+    (effort_label, budget_tokens_or_None). budget is None for low/absent,
+    meaning the body was left untouched."""
+    output_config = parsed_json.get("output_config")
+    effort = output_config.get("effort") if isinstance(output_config, dict) else None
+    if effort not in EFFORT_BUDGETS:
+        return (effort or "low", None)
+
+    budget = EFFORT_BUDGETS[effort]
+    # Replace the adaptive thinking object outright -- llama-server has no
+    # concept of "adaptive" and would otherwise just ignore it.
+    parsed_json["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    ctk = parsed_json.get("chat_template_kwargs")
+    if not isinstance(ctk, dict):
+        ctk = {}
+    ctk["enable_thinking"] = True
+    parsed_json["chat_template_kwargs"] = ctk
+    # output_config is left in place; llama-server has no code path that
+    # reads it, so it's harmless to forward unchanged.
+    return (effort, budget)
+
+
+# --------------------------------------------------------------------------
+# HTTP handler
+# --------------------------------------------------------------------------
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "claude-local-router/1.0"
+
+    def log_message(self, fmt, *args):
+        pass  # we log our own line per request; silence the stdlib default
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def do_PATCH(self):
+        self._handle("PATCH")
+
+    def do_HEAD(self):
+        self._handle("HEAD")
+
+    def do_OPTIONS(self):
+        self._handle("OPTIONS")
+
+    # -- request body -----------------------------------------------------
+
+    def _read_body(self):
+        length = self.headers.get("Content-Length")
+        if length is not None:
+            try:
+                n = int(length)
+            except ValueError:
+                n = 0
+            return self.rfile.read(n) if n > 0 else b""
+        if (self.headers.get("Transfer-Encoding", "") or "").lower() == "chunked":
+            return self._read_chunked_body()
+        return b""
+
+    def _read_chunked_body(self):
+        chunks = []
+        while True:
+            size_line = self.rfile.readline().strip()
+            if not size_line:
+                break
+            try:
+                size = int(size_line.split(b";")[0], 16)
+            except ValueError:
+                break
+            if size == 0:
+                self.rfile.readline()
+                break
+            chunks.append(self.rfile.read(size))
+            self.rfile.readline()  # trailing CRLF
+        return b"".join(chunks)
+
+    # -- dispatch -----------------------------------------------------------
+
+    def _handle(self, method):
+        path = self.path
+
+        if method == "GET" and path == "/health":
+            self._router_health()
+            return
+
+        try:
+            body = self._read_body()
+        except Exception as e:
+            self._send_local_json(400, json.dumps({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": f"bad request body: {e}"},
+            }).encode())
+            return
+
+        model_name = None
+        parsed_json = None
+        if body:
+            try:
+                candidate = json.loads(body)
+                if isinstance(candidate, dict):
+                    parsed_json = candidate
+                    model_name = candidate.get("model")
+            except json.JSONDecodeError:
+                parsed_json = None
+
+        route = decide_route(model_name)
+
+        if route.kind == "down":
+            log(f"route=down model={model_name} status=503 ms=0")
+            self._send_local_json(503, json.dumps({
+                "type": "error",
+                "error": {"type": "api_error", "message": UNAVAILABLE_MESSAGE},
+            }).encode())
+            return
+
+        out_body = body
+        body_changed = False
+        if route.model_override and parsed_json is not None:
+            parsed_json["model"] = route.model_override
+            if route.kind == "small":
+                # Unconditional, not just when the field is absent: Claude
+                # Code 2.1.235 sends thinking:{type:adaptive,...} on every
+                # request, and Ollama has no idea what "adaptive" means, so
+                # leaving it in place is the same bug as leaving it out --
+                # Qwen3.5's hybrid reasoning mode burns the whole output
+                # budget thinking before ever answering a title/summary/
+                # compaction call. Always overwrite it with an explicit
+                # disable. See docs/router.md.
+                parsed_json["thinking"] = {"type": "disabled"}
+            body_changed = True
+
+        effort_label, effort_budget = None, None
+        if route.kind == "primary" and parsed_json is not None and EFFORT_THINKING_ENABLED:
+            effort_label, effort_budget = apply_effort_thinking(parsed_json)
+            if effort_budget is not None:
+                body_changed = True
+
+        if body_changed:
+            out_body = json.dumps(parsed_json).encode("utf-8")
+
+        self._proxy(method, path, route, out_body, effort_label=effort_label, effort_budget=effort_budget)
+
+    # -- proxying -----------------------------------------------------------
+
+    def _proxy(self, method, path, route, out_body, effort_label=None, effort_budget=None):
+        target = urllib.parse.urlparse(route.url)
+        conn_cls = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+        port = target.port or (443 if target.scheme == "https" else 80)
+
+        fwd_headers = {}
+        for k, v in self.headers.items():
+            if k.lower() in HOP_BY_HOP or k.lower() == "host":
+                continue
+            fwd_headers[k] = v
+        fwd_headers["Host"] = target.hostname + (f":{target.port}" if target.port else "")
+        if out_body:
+            fwd_headers["Content-Length"] = str(len(out_body))
+
+        model_for_log = route.model_override
+        if model_for_log is None:
+            try:
+                model_for_log = json.loads(out_body).get("model") if out_body else None
+            except Exception:
+                model_for_log = None
+
+        effort_note = ""
+        if effort_label is not None:
+            effort_note = f" effort={effort_label}"
+            if effort_budget is not None:
+                effort_note += f" thinking_budget={effort_budget}"
+
+        t0 = time.monotonic()
+        try:
+            conn = conn_cls(target.hostname, port, timeout=280)
+            conn.request(method, path, body=out_body if out_body else None, headers=fwd_headers)
+            resp = conn.getresponse()
+        except Exception as e:
+            ms = int((time.monotonic() - t0) * 1000)
+            log(f"route={route.kind} model={model_for_log} status=error ms={ms}{effort_note} err={e}")
+            self._send_local_json(502, json.dumps({
+                "type": "error",
+                "error": {"type": "api_error", "message": f"upstream connection failed: {e}"},
+            }).encode())
+            return
+
+        resp_ctype = resp.getheader("Content-Type", "") or ""
+        is_stream = "text/event-stream" in resp_ctype.lower()
+
+        try:
+            if is_stream:
+                self._stream_response(resp)
+                ms = int((time.monotonic() - t0) * 1000)
+                log(f"route={route.kind} model={model_for_log} status={resp.status} ms={ms}{effort_note} stream=1")
+            else:
+                data = resp.read()
+                ms = int((time.monotonic() - t0) * 1000)
+                usage_note = ""
+                try:
+                    parsed_resp = json.loads(data)
+                    usage = parsed_resp.get("usage") if isinstance(parsed_resp, dict) else None
+                    if isinstance(usage, dict):
+                        it, ot = usage.get("input_tokens"), usage.get("output_tokens")
+                        if it is not None or ot is not None:
+                            usage_note = f" input_tokens={it} output_tokens={ot}"
+                except Exception:
+                    pass
+                self._send_buffered_response(resp, data)
+                log(f"route={route.kind} model={model_for_log} status={resp.status} ms={ms}{effort_note}{usage_note}")
+        except (BrokenPipeError, ConnectionResetError):
+            ms = int((time.monotonic() - t0) * 1000)
+            log(f"route={route.kind} model={model_for_log} status={resp.status} ms={ms}{effort_note} client_disconnected=1")
+        finally:
+            conn.close()
+
+    def _stream_response(self, resp):
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() in HOP_BY_HOP:
+                continue
+            self.send_header(k, v)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        while True:
+            # read1(), not read(): HTTPResponse.read(n) on a chunked stream
+            # blocks trying to fill the full n bytes, pulling in and
+            # coalescing later chunks that haven't arrived yet. For SSE,
+            # where each upstream chunk is a small token/event flushed on
+            # its own, that reintroduces exactly the buffering this proxy
+            # is supposed to avoid. read1() returns as soon as any data is
+            # available instead.
+            chunk = resp.read1(65536)
+            if not chunk:
+                break
+            self.wfile.write(f"{len(chunk):x}\r\n".encode())
+            self.wfile.write(chunk)
+            self.wfile.write(b"\r\n")
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def _send_buffered_response(self, resp, data):
+        self.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() in HOP_BY_HOP:
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _router_health(self):
+        body = json.dumps({"status": "ok"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_local_json(self, status, body_bytes):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body_bytes)))
+        self.end_headers()
+        try:
+            self.wfile.write(body_bytes)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+# --------------------------------------------------------------------------
+# startup: idempotent, daemonizing by default, foreground with --once
+# --------------------------------------------------------------------------
+
+def port_in_use(port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
+
+
+def port_is_our_router(port):
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+        conn.request("GET", "/health")
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        if resp.status != 200:
+            return False
+        parsed = json.loads(data)
+        return isinstance(parsed, dict) and parsed.get("status") == "ok"
+    except Exception:
+        return False
+
+
+def run_foreground(port):
+    ThreadingHTTPServer.allow_reuse_address = True
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), ProxyHandler)
+
+    def handle_signal(signum, _frame):
+        log(f"router: received signal {signum}, shutting down")
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    log(
+        f"router: listening on 127.0.0.1:{port} "
+        f"primary={PRIMARY} fallback={FALLBACK} "
+        f"small={SMALL_UPSTREAM} small_model={SMALL_MODEL}->{SMALL_UPSTREAM_MODEL}"
+    )
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+
+
+def daemon_start(port, log_path):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    if port_in_use(port):
+        if port_is_our_router(port):
+            print(f"claude-local-router: already running on port {port}", file=sys.stderr)
+            sys.exit(0)
+        print(f"claude-local-router: port {port} is busy with something else", file=sys.stderr)
+        sys.exit(1)
+
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    script = os.path.abspath(__file__)
+    args = [sys.executable, script, "--once", "--port", str(port), "--log", str(log_path)]
+    with open(log_path, "a") as logf:
+        proc = subprocess.Popen(
+            args, stdout=logf, stderr=logf, stdin=subprocess.DEVNULL, start_new_session=True,
+        )
+    PIDFILE.write_text(str(proc.pid))
+
+    for _ in range(30):
+        if port_is_our_router(port):
+            print(
+                f"claude-local-router: started on port {port}, pid {proc.pid}, log {log_path}",
+                file=sys.stderr,
+            )
+            return
+        time.sleep(0.2)
+    print(
+        f"claude-local-router: started (pid {proc.pid}) but did not become healthy "
+        f"within 6s; check {log_path}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--once", action="store_true", help="run in the foreground instead of daemonizing")
+    ap.add_argument("--log", default=None, help="log file (daemon mode default: ~/.claude-local/router.log)")
+    args = ap.parse_args()
+
+    if args.once:
+        if args.log:
+            set_log_stream(open(args.log, "a", buffering=1))
+        run_foreground(args.port)
+    else:
+        daemon_start(args.port, args.log or DEFAULT_LOG)
+
+
+if __name__ == "__main__":
+    main()

@@ -30,3 +30,11 @@ case ":$PATH:" in
   *":$BIN:"*) ;;
   *) echo "warning: $BIN is not on PATH" ;;
 esac
+
+# Bring the rest of the profile (CLAUDE.md, agents, commands, skills,
+# merged settings, curated plugins) up to date. sync-profile is itself
+# idempotent, so this is safe to run on every install.sh invocation.
+if [[ -x "$REPO/bin/sync-profile" ]]; then
+  echo
+  "$REPO/bin/sync-profile"
+fi

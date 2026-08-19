@@ -49,10 +49,19 @@ Measured, via /api/ps (`size` vs `size_vram`):
 ## Isolation
 
 `CLAUDE_CONFIG_DIR=~/.claude-local` gives the local agent its own profile:
-no OAuth account, no plugins, no MCP servers, no global CLAUDE.md.
+no OAuth account, no Anthropic credentials, no MCP servers (`--strict-mcp-config`
+blocks any at the launcher level regardless of what's installed).
 `~/.claude.json`, the login keychain entry, and `~/.claude/` are never read or
 written by it. Nothing is exported into the login shell, so a plain `claude`
 in a new terminal has no ANTHROPIC_* variables set.
+
+The profile does carry over a curated slice of the normal `claude` setup --
+skills, slash commands, agents, global CLAUDE.md, keybindings, status line,
+and a small plugin set -- so `claude-local` feels like `claude` rather than
+a bare install. `bin/sync-profile` builds this from `~/.claude` and is safe
+to re-run any time the source changes. Full details, the exact plugin list
+and why each exclusion was made, and the outstanding verify-later items are
+in `docs/local-profile.md`.
 
 ## Performance
 

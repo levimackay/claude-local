@@ -6,10 +6,12 @@
 # the source side, and claude-local keeps working with zero Anthropic
 # credentials either way.
 #
-# Env overrides:
-#   SYNC_INCLUDE_DESIGN_SKILLS=1   force the ~70 pure visual-style skills
-#                                  into skills/ instead of skills-optional/
-#                                  (blows the token budget -- see docs/local-profile.md)
+# Skills: all of ~/.claude/skills is synced into skills/ with no split.
+# Measurement (docs/local-profile.md) found the skills catalog costs ~0
+# extra prompt tokens in -p mode -- 5 skills and 72 skills measured
+# identical at ~23.4k total tokens -- so there is no token reason to trim
+# the set. Plugins are the real prompt-size driver; those are curated
+# separately, below.
 
 set -euo pipefail
 
@@ -21,13 +23,37 @@ if [[ ! -d "$SRC" ]]; then
   exit 1
 fi
 
-mkdir -p "$DST" "$DST/agents" "$DST/commands" "$DST/skills" "$DST/skills-optional"
+mkdir -p "$DST" "$DST/agents" "$DST/commands" "$DST/skills"
+
+# Stale layout from an earlier version of this script -- all skills live in
+# skills/ now, nothing is held back in skills-optional/ any more.
+[[ -d "$DST/skills-optional" ]] && rm -rf "$DST/skills-optional"
 
 # ---------------------------------------------------------------------------
 # 1. CLAUDE.md -- copy, then append local-model operating notes. Never
-#    remove or rewrite the user's own content.
+#    remove or rewrite the user's own content. Idempotent: strip a
+#    previously-appended notes section before appending a fresh one, so
+#    re-running never duplicates it.
 # ---------------------------------------------------------------------------
-cp "$SRC/CLAUDE.md" "$DST/CLAUDE.md"
+python3 - "$SRC/CLAUDE.md" "$DST/CLAUDE.md" <<'PYEOF'
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+MARKER = "\n# Local model notes\n"
+
+with open(src_path) as f:
+    content = f.read()
+
+# The source is the user's own CLAUDE.md and should never carry the marker,
+# but guard anyway so a stray marker in the source can't get duplicated.
+idx = content.find(MARKER)
+if idx != -1:
+    content = content[:idx]
+
+with open(dst_path, "w") as f:
+    f.write(content)
+PYEOF
+
 cat >> "$DST/CLAUDE.md" <<'EOF'
 
 # Local model notes
@@ -55,126 +81,107 @@ rsync -a --delete "$SRC/agents/" "$DST/agents/"
 rsync -a --delete "$SRC/commands/" "$DST/commands/"
 
 # ---------------------------------------------------------------------------
-# 4. skills/ -- split into three buckets:
-#      CORE   : genuinely useful, always synced into skills/
-#      MISC   : real tools but off-topic for a coding fallback (video
-#                authoring, Codex-only) -- synced into skills-optional/
-#      REST   : ~70 pure visual-style skills (bento, brutalism, cafe, ...) --
-#                synced into skills-optional/ by default; only promoted into
-#                skills/ if SYNC_INCLUDE_DESIGN_SKILLS=1, because measurement
-#                showed they blow the 28k token budget. See docs/local-profile.md.
+# 4. skills/ -- copy all, no split. See header comment for why.
 # ---------------------------------------------------------------------------
-CORE_SKILLS=(graphify design-taste-frontend awesome-design-md web-design-guidelines playwright-cli)
-MISC_SKILLS=(image-to-code remotion-best-practices remotion-captions remotion-create
-             remotion-docs remotion-interactivity remotion-maps remotion-markup
-             remotion-multimedia remotion-render remotion-saas remotion-studio
-             remotion-upgrade)
-
-rm -rf "$DST/skills" "$DST/skills-optional"
-mkdir -p "$DST/skills" "$DST/skills-optional"
-
-for d in "$SRC"/skills/*/; do
-  name="${d:t:h}"
-  name="${d%/}"; name="${name:t}"
-  is_core=0
-  for c in "${CORE_SKILLS[@]}"; do [[ "$name" == "$c" ]] && is_core=1; done
-  is_misc=0
-  for m in "${MISC_SKILLS[@]}"; do [[ "$name" == "$m" ]] && is_misc=1; done
-
-  if (( is_core )); then
-    rsync -a "$d" "$DST/skills/$name/"
-  elif (( is_misc )); then
-    rsync -a "$d" "$DST/skills-optional/$name/"
-    echo "off-topic for a local coding fallback (video authoring / Codex-only), enable by hand if needed" \
-      > "$DST/skills-optional/$name/.why-optional"
-  else
-    # pure visual-style skill
-    if [[ "${SYNC_INCLUDE_DESIGN_SKILLS:-0}" == "1" ]]; then
-      rsync -a "$d" "$DST/skills/$name/"
-    else
-      rsync -a "$d" "$DST/skills-optional/$name/"
-      echo "visual-style skill; excluded by default, its description alone costs prompt budget across ~70 of these -- see docs/local-profile.md" \
-        > "$DST/skills-optional/$name/.why-optional"
-    fi
-  fi
-done
+rsync -a --delete "$SRC/skills/" "$DST/skills/"
 
 # ---------------------------------------------------------------------------
-# 5. settings.json -- merge curated. Preserve an existing ~/.claude-local
-#    settings.json's own permissions.allow entries (union, de-duplicated)
-#    rather than clobbering them.
+# 5. settings.json -- merge curated. Starts from whatever is already in the
+#    local settings.json (preserving any key this script doesn't manage,
+#    e.g. enabledPlugins, which `claude plugin install/uninstall` owns),
+#    then overwrites only the fields this profile is responsible for.
+#    Deliberately never copies hooks, env blocks, model, or anything that
+#    references claude-mem or network services.
 # ---------------------------------------------------------------------------
-python3 - "$SRC/settings.json" "$DST/settings.json" <<'PYEOF'
+STATUSLINE_INFO=$(python3 - "$SRC/settings.json" "$DST/settings.json" "$SRC/settings.local.json" <<'PYEOF'
 import json, sys, os
 
-src_path, dst_path = sys.argv[1], sys.argv[2]
+src_path, dst_path, local_path = sys.argv[1], sys.argv[2], sys.argv[3]
 
-with open(src_path) as f:
-    src = json.load(f)
+def load(path):
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except json.JSONDecodeError:
+        return {}
 
-dst = {}
-if os.path.exists(dst_path):
-    with open(dst_path) as f:
-        try:
-            dst = json.load(f)
-        except json.JSONDecodeError:
-            dst = {}
+src = load(src_path)
+dst = load(dst_path)
+local = load(local_path)
 
 src_allow = src.get("permissions", {}).get("allow", [])
 dst_allow = dst.get("permissions", {}).get("allow", [])
-merged_allow = sorted(set(src_allow) | set(dst_allow))
+local_allow = local.get("permissions", {}).get("allow", [])
+merged_allow = sorted(set(src_allow) | set(dst_allow) | set(local_allow))
+# Never carry over a permission that references claude-mem -- that plugin
+# is explicitly excluded from the local profile.
+merged_allow = [a for a in merged_allow if "claude-mem" not in a]
 
-settings_local_path = os.path.join(os.path.dirname(src_path), "settings.local.json")
-if os.path.exists(settings_local_path):
-    with open(settings_local_path) as f:
-        local = json.load(f)
-    merged_allow = sorted(set(merged_allow) | set(local.get("permissions", {}).get("allow", [])))
+# Start from the existing local file so unmanaged keys survive.
+out = dict(dst)
 
-out = {
-    "includeCoAuthoredBy": False,
-    "permissions": {
-        "allow": merged_allow,
-        "defaultMode": "acceptEdits",
-    },
-    "enabledPlugins": dst.get("enabledPlugins", {}),
-    "theme": src.get("theme", dst.get("theme", "dark-daltonized")),
-    "effortLevel": "low",
-}
+# Never carry these over, regardless of where they came from.
+for forbidden in ("hooks", "env", "model"):
+    out.pop(forbidden, None)
+
+# Strip any enabledPlugins entry that references claude-mem -- that plugin
+# is explicitly excluded from the local profile (see docs/local-profile.md).
+if "enabledPlugins" in out:
+    out["enabledPlugins"] = {
+        k: v for k, v in out["enabledPlugins"].items()
+        if "claude-mem" not in k
+    }
+
+out["includeCoAuthoredBy"] = False
+
+perms = dict(out.get("permissions", {}))
+perms["allow"] = merged_allow
+perms["defaultMode"] = "acceptEdits"
+out["permissions"] = perms
+
+out["theme"] = src.get("theme", dst.get("theme", "dark-daltonized"))
+out["effortLevel"] = "low"
+
+statusline_script = ""
+if "statusLine" in src:
+    sl = dict(src["statusLine"])
+    cmd = sl.get("command", "")
+    marker = ".claude/scripts/"
+    if marker in cmd:
+        # Pull the script's basename out so bash can copy the file itself,
+        # then rewrite the command to point at its new home.
+        after = cmd.split(marker, 1)[1]
+        statusline_script = after.split()[0] if after else ""
+        cmd = cmd.replace(f"$HOME/{marker}", f"$HOME/.claude-local/scripts/") \
+                 .replace(f"~/{marker}", "~/.claude-local/scripts/") \
+                 .replace(marker, ".claude-local/scripts/")
+        sl["command"] = cmd
+    out["statusLine"] = sl
+elif "statusLine" in dst:
+    # Source has no statusLine any more; drop the stale local copy too.
+    out.pop("statusLine", None)
 
 if "keybindings" in src:
     out["keybindings"] = src["keybindings"]
-
-# statusLine: only carry over if present and it references a script we can copy
-sl = src.get("statusLine")
-if sl:
-    out["statusLine"] = sl
 
 with open(dst_path, "w") as f:
     json.dump(out, f, indent=2)
     f.write("\n")
 
-print(f"merged settings.json: {len(merged_allow)} allow entries")
+print(f"merged settings.json: {len(merged_allow)} allow entries", file=sys.stderr)
+print(statusline_script)
 PYEOF
+)
 
-# Copy a statusLine script if one is referenced and lives under ~/.claude/scripts
-STATUSLINE_CMD=$(python3 -c "
-import json
-try:
-    s = json.load(open('$SRC/settings.json'))
-    print(s.get('statusLine', {}).get('command', ''))
-except Exception:
-    pass
-" 2>/dev/null || true)
-
-if [[ -n "$STATUSLINE_CMD" && "$STATUSLINE_CMD" == *".claude/scripts/"* ]]; then
+# Copy the statusLine script itself, if the merge step found one under
+# ~/.claude/scripts/.
+if [[ -n "$STATUSLINE_INFO" && -f "$SRC/scripts/$STATUSLINE_INFO" ]]; then
   mkdir -p "$DST/scripts"
-  SCRIPT_NAME="${STATUSLINE_CMD##*/}"
-  SCRIPT_NAME="${SCRIPT_NAME%% *}"
-  if [[ -f "$SRC/scripts/$SCRIPT_NAME" ]]; then
-    cp "$SRC/scripts/$SCRIPT_NAME" "$DST/scripts/$SCRIPT_NAME"
-    chmod +x "$DST/scripts/$SCRIPT_NAME"
-    echo "copied statusLine script: $SCRIPT_NAME (path rewritten to \$HOME/.claude-local/scripts/)"
-  fi
+  cp "$SRC/scripts/$STATUSLINE_INFO" "$DST/scripts/$STATUSLINE_INFO"
+  chmod +x "$DST/scripts/$STATUSLINE_INFO"
+  echo "copied statusLine script: $STATUSLINE_INFO (path rewritten to \$HOME/.claude-local/scripts/)"
 fi
 
 # keybindings.json, if the user has one
@@ -187,10 +194,70 @@ if [[ ! -f "$DST/empty-mcp.json" ]]; then
   echo '{"mcpServers": {}}' > "$DST/empty-mcp.json"
 fi
 
+# ---------------------------------------------------------------------------
+# 6. plugins -- curated set, installed/uninstalled via `claude plugin`.
+#    See docs/local-profile.md for the full list and the reasoning behind
+#    each inclusion/exclusion. Idempotent: checks `claude plugin list`
+#    first and only acts on the delta.
+# ---------------------------------------------------------------------------
+CLAUDE_LOCAL_MARKETPLACES=(
+  "superpowers-marketplace|https://github.com/obra/superpowers-marketplace"
+)
+
+WANTED_PLUGINS=(
+  "superpowers@superpowers-marketplace"
+  "commit-commands@claude-plugins-official"
+  "code-review@claude-plugins-official"
+  "feature-dev@claude-plugins-official"
+  "pr-review-toolkit@claude-plugins-official"
+  "code-simplifier@claude-plugins-official"
+  "ralph-loop@claude-plugins-official"
+  "hookify@claude-plugins-official"
+  "claude-md-management@claude-plugins-official"
+  "session-report@claude-plugins-official"
+  "skill-creator@claude-plugins-official"
+  "frontend-design@claude-plugins-official"
+)
+
+for entry in "${CLAUDE_LOCAL_MARKETPLACES[@]}"; do
+  mp_name="${entry%%|*}"
+  mp_source="${entry#*|}"
+  if ! CLAUDE_CONFIG_DIR="$DST" claude plugin marketplace list 2>/dev/null | grep -q "$mp_name"; then
+    CLAUDE_CONFIG_DIR="$DST" claude plugin marketplace add "$mp_source" || true
+  fi
+done
+# claude-plugins-official ships with Claude Code itself and is already a
+# known marketplace by default; no explicit `marketplace add` needed for it.
+
+INSTALLED_RAW=$(CLAUDE_CONFIG_DIR="$DST" claude plugin list 2>/dev/null || true)
+
+for plugin in "${WANTED_PLUGINS[@]}"; do
+  if ! echo "$INSTALLED_RAW" | grep -qF "$plugin"; then
+    echo "sync-profile: installing $plugin"
+    CLAUDE_CONFIG_DIR="$DST" claude plugin install "$plugin" -y || \
+      print -u2 "sync-profile: failed to install $plugin (continuing)"
+  fi
+done
+
+# Reconcile: uninstall anything installed that isn't in the curated set.
+INSTALLED_NAMES=$(echo "$INSTALLED_RAW" | grep '@' | sed -E 's/^[^a-zA-Z0-9]*//' | awk '{print $1}')
+for installed in ${(f)INSTALLED_NAMES}; do
+  [[ -z "$installed" ]] && continue
+  keep=0
+  for wanted in "${WANTED_PLUGINS[@]}"; do
+    [[ "$installed" == "$wanted" ]] && keep=1
+  done
+  if (( ! keep )); then
+    echo "sync-profile: uninstalling $installed (not in curated set)"
+    CLAUDE_CONFIG_DIR="$DST" claude plugin uninstall "$installed" -y || \
+      print -u2 "sync-profile: failed to uninstall $installed (continuing)"
+  fi
+done
+
 echo
-echo "sync-profile: CLAUDE.md, agents/, commands/, skills/, settings.json synced."
-echo "  skills/          : $(ls "$DST/skills" | wc -l | tr -d ' ') skills"
-echo "  skills-optional/ : $(ls "$DST/skills-optional" | wc -l | tr -d ' ') skills"
+echo "sync-profile: CLAUDE.md, agents/, commands/, skills/, settings.json, plugins synced."
+echo "  skills/  : $(ls "$DST/skills" | wc -l | tr -d ' ') skills"
+echo "  plugins  : $(CLAUDE_CONFIG_DIR="$DST" claude plugin list 2>/dev/null | grep -c '@' || echo 0) installed"
 echo
-echo "Next: install curated plugins by hand (see docs/local-profile.md), then measure:"
+echo "Verify later (needs the model, see docs/local-profile.md):"
 echo "  cd /tmp && claude-local -p \"say hi\" --output-format json"

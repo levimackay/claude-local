@@ -15,6 +15,9 @@ REM   HOST        default 100.68.16.117
 REM   PORT        default 8080
 REM   LLAMA_BIN   default C:\llama\bin\llama-server.exe
 REM   LOG_FILE    default C:\llama\logs\server.log
+REM   EXTRA_ARGS  default (empty) appended verbatim to the llama-server
+REM               command line, e.g. for one-off tuning flags without
+REM               editing this file
 
 setlocal enabledelayedexpansion
 
@@ -36,6 +39,7 @@ if not defined HOST set "HOST=100.68.16.117"
 if not defined PORT set "PORT=8080"
 if not defined LLAMA_BIN set "LLAMA_BIN=C:\llama\bin\llama-server.exe"
 if not defined LOG_FILE set "LOG_FILE=C:\llama\logs\server.log"
+if not defined EXTRA_ARGS set "EXTRA_ARGS="
 
 if not exist "%MODEL_PATH%" (
   echo ERROR: model file not found: %MODEL_PATH%
@@ -75,6 +79,7 @@ echo Alias: %ALIAS% >> "%LOG_FILE%"
 echo N_CPU_MOE=%N_CPU_MOE% CTX=%CTX% HOST=%HOST% PORT=%PORT% >> "%LOG_FILE%"
 
 echo Starting llama-server (alias=%ALIAS%, n-cpu-moe=%N_CPU_MOE%, ctx=%CTX%)...
+if defined EXTRA_ARGS echo Extra args: %EXTRA_ARGS%
 "%LLAMA_BIN%" ^
   -m "%MODEL_PATH%" ^
   --alias %ALIAS% ^
@@ -82,6 +87,6 @@ echo Starting llama-server (alias=%ALIAS%, n-cpu-moe=%N_CPU_MOE%, ctx=%CTX%)...
   --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 ^
   -c %CTX% --jinja ^
   --host %HOST% --port %PORT% ^
-  --metrics -np 1 >> "%LOG_FILE%" 2>&1
+  --metrics -np 1 %EXTRA_ARGS% >> "%LOG_FILE%" 2>&1
 
 endlocal

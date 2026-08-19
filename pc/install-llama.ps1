@@ -1,14 +1,19 @@
 <#
 .SYNOPSIS
-  Installs llama.cpp (Windows CUDA build) and the Qwen3.6-35B-A3B GGUF model
-  into C:\llama. Idempotent: re-running skips anything already present at the
-  expected size.
+  Installs llama.cpp (Windows Vulkan build) and the Qwen3.6-35B-A3B GGUF
+  model into C:\llama. Idempotent: re-running skips anything already
+  present at the expected size.
 
 .DESCRIPTION
   Part of the claude-local llama-server backend (see
   docs/superpowers/specs/2026-08-19-llama-server-qwen36-design.md in the
   claude-local repo on the Mac). Does not touch Ollama or any existing
   Ollama models.
+
+  Target GPU is AMD (Radeon RX 9060 XT, RDNA4), not NVIDIA -- there is no
+  CUDA on this machine. The Vulkan build is the default and works on any
+  GPU with a Vulkan driver, AMD included. See pc/README.md for the
+  optional ROCm/HIP path, which is faster on this GPU but less proven.
 
   Run over SSH from the Mac as:
     ssh <windows-host> "powershell -ExecutionPolicy Bypass -File C:\llama\install-llama.ps1"
@@ -17,15 +22,16 @@
   `ssh <host> mkdir C:\llama` then `scp -r pc/* <host>:C:\llama\`)
 
 .NOTES
-  Requires: PowerShell 5.1+ (ships with Windows 11), internet access,
-  nvidia-smi on PATH (installed with the NVIDIA driver).
+  Requires: PowerShell 5.1+ (ships with Windows 11), internet access.
+  Written for PowerShell 5.1 compatibility: no ternary operator, no ??
+  null-coalescing operator, no -Parallel.
 #>
 
 [CmdletBinding()]
 param(
-  # Override to force a specific CUDA runtime family if 12.x assets ever
-  # disappear from a release. Must match a "win-cuda-<X>-x64.zip" asset.
-  [string]$CudaSeries = '12',
+  # Use the plain CPU-only Windows build instead of Vulkan. Fallback for
+  # when the Vulkan runtime is missing or misbehaves on this GPU/driver.
+  [switch]$CpuOnly,
 
   [string]$InstallRoot = 'C:\llama',
 
@@ -50,7 +56,7 @@ function Get-FileSizeIfExists($path) {
 }
 
 # ---------------------------------------------------------------------------
-# 0. Preflight: disk space and GPU
+# 0. Preflight: disk space, GPU, Vulkan runtime
 # ---------------------------------------------------------------------------
 Write-Step "Preflight checks"
 
@@ -72,29 +78,39 @@ if ($freeBytes -lt $MinFreeBytes) {
   exit 1
 }
 
-$nvidiaSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-if (-not $nvidiaSmi) {
-  Write-Error "nvidia-smi not found on PATH. Install/verify the NVIDIA driver before continuing."
-  exit 1
+# No nvidia-smi on this machine -- the GPU is AMD. Use WMI/CIM instead, which
+# works for any vendor. This is informational only; we never fail the
+# install based on what it reports.
+Write-Host "GPU(s) detected:"
+Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-Table -AutoSize | Out-String | Write-Host
+
+if (-not $CpuOnly) {
+  $vulkanDll = 'C:\Windows\System32\vulkan-1.dll'
+  if (-not (Test-Path -LiteralPath $vulkanDll)) {
+    Write-Error "Vulkan runtime not found ($vulkanDll missing). The Vulkan build of llama-server will not run without it. Update the AMD Adrenalin driver (it ships the Vulkan runtime), or re-run this script with -CpuOnly to install the CPU-only build instead."
+    exit 1
+  }
+  Write-Host "Vulkan runtime found: $vulkanDll"
 }
-$gpuInfo = & nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
-Write-Host "GPU: $gpuInfo"
 
 # ---------------------------------------------------------------------------
-# 1. llama.cpp Windows CUDA build
+# 1. llama.cpp Windows build (Vulkan by default, CPU-only with -CpuOnly)
 # ---------------------------------------------------------------------------
 Write-Step "Resolving latest llama.cpp release"
 
 # Asset naming as of build b10502 (verified 2026-08-19 against
 # https://api.github.com/repos/ggml-org/llama.cpp/releases/latest):
-#   llama-b<BUILD>-bin-win-cuda-<CUDA_MAJOR>.<CUDA_MINOR>-x64.zip   (main binaries)
-#   cudart-llama-bin-win-cuda-<CUDA_MAJOR>.<CUDA_MINOR>-x64.zip     (CUDA runtime DLLs)
-# Recent releases ship both a 12.x and a 13.x CUDA build. We pick 12.x by
-# default (broader driver compatibility); override with -CudaSeries 13 if
-# the installed NVIDIA driver requires it (check with nvidia-smi's
-# "CUDA Version" field in the header).
-$binAssetRegex = "^llama-b(\d+)-bin-win-cuda-$([regex]::Escape($CudaSeries))\.(\d+)-x64\.zip$"
-$cudartAssetRegex = "^cudart-llama-bin-win-cuda-$([regex]::Escape($CudaSeries))\.(\d+)-x64\.zip$"
+#   llama-b<BUILD>-bin-win-vulkan-x64.zip   (Vulkan build, works on any GPU
+#                                             vendor with a Vulkan driver)
+#   llama-b<BUILD>-bin-win-cpu-x64.zip      (CPU-only build, -CpuOnly)
+# No cudart-equivalent download is needed for either: the Vulkan build
+# links against the system Vulkan loader (vulkan-1.dll, checked above,
+# shipped by the GPU driver) rather than a redistributable runtime zip.
+if ($CpuOnly) {
+  $binAssetRegex = '^llama-b(\d+)-bin-win-cpu-x64\.zip$'
+} else {
+  $binAssetRegex = '^llama-b(\d+)-bin-win-vulkan-x64\.zip$'
+}
 
 $releaseUrl = 'https://api.github.com/repos/ggml-org/llama.cpp/releases/latest'
 $headers = @{ 'User-Agent' = 'claude-local-install-script' }
@@ -102,12 +118,6 @@ $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers
 
 $binAsset = $release.assets |
   Where-Object { $_.name -match $binAssetRegex } |
-  Sort-Object { [int]([regex]::Match($_.name, $binAssetRegex).Groups[2].Value) } -Descending |
-  Select-Object -First 1
-
-$cudartAsset = $release.assets |
-  Where-Object { $_.name -match $cudartAssetRegex } |
-  Sort-Object { [int]([regex]::Match($_.name, $cudartAssetRegex).Groups[2].Value) } -Descending |
   Select-Object -First 1
 
 if (-not $binAsset) {
@@ -117,11 +127,6 @@ if (-not $binAsset) {
 
 Write-Host "Release: $($release.tag_name)"
 Write-Host "Bin asset: $($binAsset.name) ($([math]::Round($binAsset.size/1MB,1)) MB)"
-if ($cudartAsset) {
-  Write-Host "Cudart asset: $($cudartAsset.name) ($([math]::Round($cudartAsset.size/1MB,1)) MB)"
-} else {
-  Write-Host "No separate cudart zip in this release (runtime DLLs may already be bundled in the bin zip)."
-}
 
 $downloadDir = Join-Path $env:TEMP 'llama-install'
 New-Item -ItemType Directory -Force -Path $downloadDir | Out-Null
@@ -141,13 +146,6 @@ Get-AssetIfNeeded -asset $binAsset -destZip $binZip
 
 Write-Host "Extracting $($binAsset.name) to $binDir"
 Expand-Archive -Path $binZip -DestinationPath $binDir -Force
-
-if ($cudartAsset) {
-  $cudartZip = Join-Path $downloadDir $cudartAsset.name
-  Get-AssetIfNeeded -asset $cudartAsset -destZip $cudartZip
-  Write-Host "Extracting $($cudartAsset.name) to $binDir"
-  Expand-Archive -Path $cudartZip -DestinationPath $binDir -Force
-}
 
 # Some releases nest the extracted files under a subfolder (e.g. build\bin).
 # Flatten so llama-server.exe ends up directly in C:\llama\bin.

@@ -6,6 +6,10 @@
 .DESCRIPTION
   Run over SSH from the Mac as:
     ssh <windows-host> "powershell -ExecutionPolicy Bypass -File C:\llama\status.ps1"
+
+  GPU is AMD (Radeon RX 9060 XT), not NVIDIA, so there is no nvidia-smi on
+  this machine. GPU memory is read from the "GPU Adapter Memory" performance
+  counters instead, which Windows exposes for any GPU vendor.
 #>
 
 [CmdletBinding()]
@@ -20,12 +24,23 @@ function Write-Step($msg) {
   Write-Host "== $msg ==" -ForegroundColor Cyan
 }
 
-Write-Step "GPU memory (nvidia-smi)"
-$nvidiaSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
-if ($nvidiaSmi) {
-  & nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv
-} else {
-  Write-Warning "nvidia-smi not found on PATH."
+Write-Step "GPU"
+Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion | Format-Table -AutoSize | Out-String | Write-Host
+
+try {
+  $dedicated = Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction Stop
+  $shared = Get-Counter '\GPU Adapter Memory(*)\Shared Usage' -ErrorAction Stop
+
+  $dedicatedBytes = ($dedicated.CounterSamples | Measure-Object -Property CookedValue -Sum).Sum
+  $sharedBytes = ($shared.CounterSamples | Measure-Object -Property CookedValue -Sum).Sum
+
+  $dedicatedGB = [math]::Round($dedicatedBytes / 1GB, 2)
+  $sharedGB = [math]::Round($sharedBytes / 1GB, 2)
+
+  Write-Host "GPU dedicated memory in use: $dedicatedGB GB"
+  Write-Host "GPU shared (system RAM) memory in use: $sharedGB GB"
+} catch {
+  Write-Warning "Could not read GPU Adapter Memory performance counters: $($_.Exception.Message)"
 }
 
 Write-Step "Port $Port listening?"
@@ -48,10 +63,7 @@ if (Test-Path -LiteralPath $LogFile) {
 }
 
 Write-Step "GET $HealthUrl"
-try {
-  $resp = Invoke-WebRequest -Uri $HealthUrl -TimeoutSec 5 -UseBasicParsing
-  Write-Host "Status: $($resp.StatusCode)"
-  Write-Host $resp.Content
-} catch {
-  Write-Warning "Health check failed: $($_.Exception.Message)"
+& curl.exe -s -m 5 -w "`nHTTP status: %{http_code}`n" $HealthUrl
+if ($LASTEXITCODE -ne 0) {
+  Write-Warning "curl.exe failed (exit $LASTEXITCODE) reaching $HealthUrl"
 }

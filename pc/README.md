@@ -74,8 +74,12 @@ Then, over SSH, in order:
    ```
 
    Idempotent: unregisters and re-creates the task and firewall rule if they
-   already exist. The task starts at next logon; to start it immediately
-   without logging off:
+   already exist. Since 2026-08-19 the task has no logon trigger: llama-server
+   holds about 15GB of VRAM while idle and made games unplayable when it
+   started by itself. Start it only when you want it (llama-resume.cmd, or
+   the command below) and stop it with llama-pause.cmd before gaming. Pass
+   `-AtLogon` to register-task.ps1 if you ever want auto-start back. To start
+   it now:
 
    ```
    ssh <windows-host> "powershell -Command \"Start-ScheduledTask -TaskName llama-server\""

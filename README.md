@@ -135,8 +135,13 @@ recreate; it just talks to whatever `llama-server` has loaded.
 The server is installed under `C:\llama` on the gaming PC (AMD Radeon RX
 9060 XT 16GB, Ryzen 7 5800X3D, 32GB DDR4, Windows 11) and managed over SSH
 from the Mac as `levib@100.68.16.117`. Scripts and the full runbook live in
-`pc/`. It runs as a scheduled task at logon, hidden, restart on failure, and
-only accepts connections from the Tailscale range.
+`pc/`. It is a scheduled task started on demand (llama-resume.cmd on the PC,
+or `Start-ScheduledTask llama-server` over SSH), hidden, restart on failure,
+and only accepts connections from the Tailscale range. It does not start at
+logon: it holds about 15GB of VRAM while idle, which is unplayable for games,
+so llama-pause.cmd before gaming and llama-resume.cmd after is the routine.
+Until the new register-task.ps1 is re-run on the PC, the old logon trigger is
+still registered there; disabling it is the first item on the deploy list.
 
 What runs:
 

@@ -20,7 +20,12 @@ param(
   [string]$ScriptPath = 'C:\llama\run-qwen36.cmd',
   [string]$FirewallRuleName = 'llama-server-8080-tailscale',
   [int]$Port = 8080,
-  [string]$AllowedRemoteRange = '100.64.0.0/10'
+  [string]$AllowedRemoteRange = '100.64.0.0/10',
+  # Off by default since 2026-08-19: llama-server holds ~15GB of VRAM while
+  # idle and made games unplayable when it auto-started at logon. The task is
+  # registered on demand only; start it with llama-resume.cmd or
+  # Start-ScheduledTask. Pass -AtLogon to restore the old behaviour.
+  [switch]$AtLogon
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,7 +56,8 @@ if (-not (Test-Path -LiteralPath $ScriptPath)) {
 }
 
 $action = New-ScheduledTaskAction -Execute $ScriptPath -WorkingDirectory (Split-Path $ScriptPath -Parent)
-$trigger = New-ScheduledTaskTrigger -AtLogOn
+$trigger = $null
+if ($AtLogon) { $trigger = New-ScheduledTaskTrigger -AtLogOn }
 $settings = New-ScheduledTaskSettingsSet `
   -Hidden `
   -RestartCount 3 `
@@ -64,9 +70,13 @@ $settings = New-ScheduledTaskSettingsSet `
 # in. Highest run level so it is not blocked by UAC virtualization.
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
 
-Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal | Out-Null
-
-Write-Host "Task '$TaskName' registered: runs $ScriptPath at logon for user $env:USERNAME, hidden window, restarts up to 3 times on failure with a 1 minute interval."
+if ($trigger) {
+  Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal | Out-Null
+  Write-Host "Task '$TaskName' registered: runs $ScriptPath at logon for user $env:USERNAME, hidden window, restarts up to 3 times on failure with a 1 minute interval."
+} else {
+  Register-ScheduledTask -TaskName $TaskName -Action $action -Settings $settings -Principal $principal | Out-Null
+  Write-Host "Task '$TaskName' registered on demand only (no logon trigger). Start it with llama-resume.cmd or Start-ScheduledTask -TaskName $TaskName; stop it with llama-pause.cmd before gaming."
+}
 
 # ---------------------------------------------------------------------------
 # Firewall rule

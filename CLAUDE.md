@@ -20,7 +20,7 @@ only in `~/.claude-local` and is gitignored. Do not commit it.
     PC      pc-1234567890          100.68.16.117    Windows, Ollama, serves tokens
     pi      pi-server              100.107.211.122  offline since ~2026-07-21
 
-Models on the PC as of 2026-08-18: `gpt-oss-cc:20b` (the working default,
+Default backend since 2026-08-19 is llama-server on port 8080 running Qwen3.6-35B-A3B (see README and pc/). Ollama models on the PC as of 2026-08-18: `gpt-oss-cc:20b` (the working default,
 98304 ctx), `qwen-coder-cc:32b`, `gpt-oss:20b`, `qwen2.5-coder:32b`,
 `qwen3.5:latest`.
 

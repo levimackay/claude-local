@@ -4,7 +4,9 @@ Claude Code as a client, with inference on the gaming PC over Tailscale.
 Completely separate from the normal `claude` command.
 
     claude        -> Anthropic, paid subscription   (untouched)
-    claude-local  -> http://100.68.16.117:11434     (gpt-oss-cc:20b)
+    claude-local  -> http://100.68.16.117:8080      llama-server, Qwen3.6-35B-A3B (default)
+    LOCAL_AGENT_BACKEND=ollama claude-local
+                  -> http://100.68.16.117:11434     Ollama, gpt-oss-cc:20b (fallback)
 
 Both run on the Mac filesystem and terminal, so `cd ~/Developer/spec-datum && claude-local`
 works on that project exactly the way `claude` would.

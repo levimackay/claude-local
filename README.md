@@ -115,36 +115,56 @@ backend keeps its original defaults: `http://100.68.16.117:11434`, model
 The llama backend has no self-heal step. There's no derived model to
 recreate; it just talks to whatever `llama-server` has loaded.
 
-llama-server is not deployed on the gaming PC yet. Running
-`LOCAL_AGENT_BACKEND=llama claude-local` right now fails cleanly at the
-health check with a "cannot reach llama-server" message. That's expected
-until the server is up.
+## llama-server on the PC
 
-## llama-server launch (runs on the PC, not written yet)
+The server is installed under `C:\llama` on the gaming PC (AMD Radeon RX
+9060 XT 16GB, Ryzen 7 5800X3D, 32GB DDR4, Windows 11) and managed over SSH
+from the Mac as `levib@100.68.16.117`. Scripts and the full runbook live in
+`pc/`. It runs as a scheduled task at logon, hidden, restart on failure, and
+only accepts connections from the Tailscale range.
 
-The planned launch command for the gaming PC:
+What runs:
 
     llama-server -m C:\llama\models\Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf ^
       --alias qwen3.6-coder ^
-      -ngl 99 --n-cpu-moe 20 ^
+      -ngl 99 --n-cpu-moe 15 ^
       --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 ^
-      -c 65536 --jinja ^
-      --host 100.68.16.117 --port 8080
+      -c 65536 --jinja --load-mode none ^
+      --chat-template-kwargs {"enable_thinking":false} ^
+      --host 100.68.16.117 --port 8080 --metrics -np 1
 
-`-ngl 99` puts every layer on GPU by default. `--n-cpu-moe 20` then pulls
-the MoE expert tensors for the first 20 layers back off GPU onto CPU/RAM;
-that number is a PC-side tuning knob, meant to be turned down until VRAM
-usage lands around 15GB at 64k context, and has not been tuned yet.
-`--flash-attn on` with `--cache-type-k q8_0 --cache-type-v q8_0` quantizes
-the KV cache to shrink its memory footprint. `-c 65536` sets the context
-window. `--jinja` turns on chat-template rendering, which tool calling
-needs.
+llama.cpp build b10502, Windows Vulkan binary. ROCm was not used because
+Ollama's ROCm path on this card logs rocblaslt errors for gfx1200; Vulkan
+is clean. `-ngl 99` puts every layer on the GPU and `--n-cpu-moe 15` pulls
+the expert tensors of the first 15 layers back to system RAM, which is the
+split Ollama cannot do. `--load-mode none` turns mmap off, which matters
+once experts live in RAM. Thinking is disabled through the chat template
+because Qwen3.6 otherwise reasons before every tool call; set `THINKING=1`
+in the PC environment to turn it back on.
+
+Tuning done 2026-08-19:
+
+    n-cpu-moe 20, mmap on    12.7 GB VRAM   decode 33/32 tok/s (4k/48k)   prefill 355/327 tok/s
+    n-cpu-moe 15, mmap off   15.0 GB VRAM   decode 36/33 tok/s (4k/48k)   prefill 871/612 tok/s
+
+15 is the floor; anything lower spills into shared memory.
 
 ## Performance (llama backend)
 
-To be measured. Decode tok/s, prefill tok/s, and the 9-turn task timing are
-all pending until the PC-side server is deployed and benchmarked. That's a
-separate track of work from this change.
+Measured 2026-08-19 with `bench/bench.py`:
+
+    decode           36 tok/s at 4k prompt, 33 tok/s at 48k prompt
+    prefill          871 tok/s at 4k, 612 tok/s at 48k
+    first message    about 28 s for a fresh Claude Code session (16k system prompt)
+    later messages   prompt cache hits, a few seconds
+    tool calls       6/6 structured on both /v1/chat/completions and /v1/messages
+    single-file fix  6 turns, 47 s, scope clean, tests pass
+    two-module fix   8 turns, 66 s, scope clean, tests pass
+
+For comparison gpt-oss-cc:20b on Ollama does the single-file fix in about
+53 s and struggles with the two-module task. The llama backend trades a
+little decode speed for a much stronger model and a long first-message
+prefill; after that the prompt cache makes turns cheap.
 
 ## Undo (llama backend)
 

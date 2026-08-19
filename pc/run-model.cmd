@@ -33,12 +33,18 @@ if "%ALIAS%"=="" (
   exit /b 1
 )
 
-if not defined N_CPU_MOE set "N_CPU_MOE=20"
+if not defined N_CPU_MOE set "N_CPU_MOE=15"
 if not defined CTX set "CTX=65536"
 if not defined HOST set "HOST=100.68.16.117"
 if not defined PORT set "PORT=8080"
 if not defined LLAMA_BIN set "LLAMA_BIN=C:\llama\bin\llama-server.exe"
 if not defined LOG_FILE set "LOG_FILE=C:\llama\logs\server.log"
+if not defined THINKING set "THINKING=0"
+REM Qwen3.6 thinks before every answer unless the chat template is told not
+REM to. Thinking costs tokens and latency on every tool call, so it is off by
+REM default; set THINKING=1 to compare.
+set "THINK_ARGS=--chat-template-kwargs {\"enable_thinking\":false}"
+if "%THINKING%"=="1" set "THINK_ARGS="
 if not defined EXTRA_ARGS set "EXTRA_ARGS="
 
 if not exist "%MODEL_PATH%" (
@@ -79,7 +85,7 @@ echo Alias: %ALIAS% >> "%LOG_FILE%"
 echo N_CPU_MOE=%N_CPU_MOE% CTX=%CTX% HOST=%HOST% PORT=%PORT% >> "%LOG_FILE%"
 
 echo Starting llama-server (alias=%ALIAS%, n-cpu-moe=%N_CPU_MOE%, ctx=%CTX%)...
-if defined EXTRA_ARGS echo Extra args: %EXTRA_ARGS%
+if defined EXTRA_ARGS echo Extra args:
 "%LLAMA_BIN%" ^
   -m "%MODEL_PATH%" ^
   --alias %ALIAS% ^
@@ -87,6 +93,6 @@ if defined EXTRA_ARGS echo Extra args: %EXTRA_ARGS%
   --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 ^
   -c %CTX% --jinja ^
   --host %HOST% --port %PORT% ^
-  --metrics -np 1 %EXTRA_ARGS% >> "%LOG_FILE%" 2>&1
+  --metrics -np 1 %THINK_ARGS% %EXTRA_ARGS% >> "%LOG_FILE%" 2>&1
 
 endlocal

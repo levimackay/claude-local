@@ -115,11 +115,12 @@ fit in VRAM.
 
 ## The backend switch
 
-`claude-local` now supports two inference backends, chosen with
+`claude-local` now supports three inference backends, chosen with
 `LOCAL_AGENT_BACKEND`:
 
     claude-local                              -> llama-server (default)
     LOCAL_AGENT_BACKEND=ollama claude-local   -> Ollama, same as before
+    LOCAL_AGENT_BACKEND=router claude-local   -> local proxy, not default yet
 
 `LOCAL_AGENT_URL`, `LOCAL_AGENT_MODEL`, and `LOCAL_AGENT_CTX` override the
 defaults for whichever backend is active. The llama backend defaults to
@@ -129,6 +130,12 @@ backend keeps its original defaults: `http://100.68.16.117:11434`, model
 
 The llama backend has no self-heal step. There's no derived model to
 recreate; it just talks to whatever `llama-server` has loaded.
+
+The router backend runs a small local reverse proxy that offloads Claude
+Code's small/fast model calls (titles, summaries, compaction) to Ollama on
+the Mac instead of the PC, and falls back from llama-server to Ollama
+automatically if the PC's primary backend goes down. See `docs/router.md`
+for how it works and the checklist for verifying it against the PC.
 
 ## llama-server on the PC
 
@@ -196,5 +203,22 @@ edit, so undoing it is either:
 or, if the PC-side llama-server is ever removed entirely, there's nothing
 left to clean up on the Mac. No derived model, no extra config dir; the
 same `~/.claude-local` isolation covers both backends.
+
+## When it doesn't work
+
+Run `claude-local-doctor` first. It's read-only, checks Tailscale, both PC
+backends, the local profile, and the Mac-side pieces phone SSH needs, and
+prints a PASS/WARN/FAIL checklist with a fix hint next to anything that
+isn't right. `claude-local-doctor --json` gives the same output as JSON.
+
+The three most common fixes, in order of likelihood:
+
+1. The gaming PC is asleep or off Tailscale. Wake it and confirm with
+   `tailscale status` that it shows online.
+2. llama-server is paused for gaming. Run `llama-resume.cmd` on the PC, or
+   use `LOCAL_AGENT_BACKEND=ollama claude-local` in the meantime.
+3. The `~/.claude-local` profile is stale (missing skills, agents, or
+   plugins compared to `~/.claude`). Run `bin/sync-profile` from this repo,
+   or `./install.sh`, which calls it as its last step.
 
 **Last updated:** 2026-08-19 10:07 MDT

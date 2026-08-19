@@ -1,0 +1,371 @@
+#!/usr/bin/env zsh
+# Read-only diagnostic for claude-local. Checks Tailscale connectivity to
+# the gaming PC, the PC's inference backends, the local ~/.claude-local
+# profile, and Mac-side prerequisites for phone SSH access. Never changes
+# anything on this Mac or the PC.
+#
+# Usage:
+#   claude-local-doctor          human-readable checklist
+#   claude-local-doctor --json   same checks, as JSON
+#
+# Test without touching the real PC:
+#   DOCTOR_PC_HOST=127.0.0.1 LOCAL_AGENT_URL=http://127.0.0.1:9998 \
+#     OLLAMA_DOCTOR_URL=http://127.0.0.1:9999 claude-local-doctor
+#
+# Every network call has a short timeout so the whole run finishes in well
+# under 15s even when the PC is completely offline.
+
+set -uo pipefail
+
+JSON_MODE=0
+[[ "${1:-}" == "--json" ]] && JSON_MODE=1
+
+TIMEOUT=4
+
+# ${0:A} resolves the symlink at ~/.local/bin/claude-local-doctor back to
+# its real path in the repo, same trick claude-local-session uses, so this
+# can read sync-profile's WANTED_PLUGINS without hardcoding it.
+SCRIPT_REAL="${0:A}"
+REPO="${SCRIPT_REAL:h:h}"
+SYNC_PROFILE="$REPO/bin/sync-profile"
+
+PC_HOST="${DOCTOR_PC_HOST:-100.68.16.117}"
+PC_HOSTNAME_PATTERN="pc-1234567890"
+
+LLAMA_URL="${LOCAL_AGENT_URL:-http://${PC_HOST}:8080}"
+OLLAMA_URL="${OLLAMA_DOCTOR_URL:-http://${PC_HOST}:11434}"
+
+# ---------------------------------------------------------------------------
+# Result collection: each check appends one row to RESULTS as
+# "GROUP\tSTATUS\tLABEL\tHINT" (HINT may be empty). Printed at the end,
+# either as the human checklist or as JSON.
+# ---------------------------------------------------------------------------
+typeset -a RESULTS
+OVERALL_FAIL=0
+
+add_result() {
+  local group="$1" chk_status="$2" label="$3" hint="${4:-}"
+  local tab=$'\t'
+  RESULTS+=("${group}${tab}${chk_status}${tab}${label}${tab}${hint}")
+  [[ "$chk_status" == "FAIL" ]] && OVERALL_FAIL=1
+}
+
+# ---------------------------------------------------------------------------
+# Tailscale
+# ---------------------------------------------------------------------------
+TS_JSON=""
+if command -v tailscale >/dev/null 2>&1; then
+  TS_JSON="$(tailscale status --json 2>/dev/null)"
+fi
+
+MAC_TS_UP=0
+PC_ONLINE=0
+MAC_DNS_NAME=""
+
+if [[ -z "$TS_JSON" ]]; then
+  add_result "Tailscale" "FAIL" "tailscale CLI / daemon" "install/start Tailscale: brew install tailscale, or open the Tailscale app"
+else
+  # python3 - reads its program from stdin, so a heredoc program can't also
+  # receive the JSON over a pipe -- it would consume the heredoc as the
+  # program and find stdin empty. Write the JSON to a temp file and pass
+  # the path as an argument instead.
+  TS_JSON_FILE=$(mktemp)
+  print -r -- "$TS_JSON" > "$TS_JSON_FILE"
+  TS_PARSED="$(python3 - "$PC_HOST" "$PC_HOSTNAME_PATTERN" "$TS_JSON_FILE" <<'PYEOF'
+import json, sys
+pc_host, pc_pattern, json_path = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    with open(json_path) as f:
+        data = json.load(f)
+except Exception:
+    print("PARSE_ERROR")
+    sys.exit(0)
+
+self_node = data.get("Self", {})
+backend_state = data.get("BackendState", "")
+dns_name = self_node.get("DNSName", "").rstrip(".")
+mac_up = 1 if backend_state == "Running" else 0
+
+pc_online = 0
+pc_found = 0
+peers = data.get("Peer", {}) or {}
+for peer in peers.values():
+    ips = peer.get("TailscaleIPs", []) or []
+    hostname = (peer.get("HostName", "") or "").lower()
+    if pc_host in ips or pc_pattern in hostname:
+        pc_found = 1
+        if peer.get("Online"):
+            pc_online = 1
+        break
+
+print(f"{mac_up}\t{dns_name}\t{pc_found}\t{pc_online}")
+PYEOF
+)"
+  rm -f "$TS_JSON_FILE"
+
+  if [[ "$TS_PARSED" == "PARSE_ERROR" || -z "$TS_PARSED" ]]; then
+    add_result "Tailscale" "FAIL" "tailscale status --json" "unexpected output; run: tailscale status --json"
+  else
+    IFS=$'\t' read -r MAC_TS_UP MAC_DNS_NAME PC_FOUND PC_ONLINE <<< "$TS_PARSED"
+
+    if (( MAC_TS_UP )); then
+      add_result "Tailscale" "PASS" "Mac Tailscale is up"
+    else
+      add_result "Tailscale" "FAIL" "Mac Tailscale is down" "run: tailscale up"
+    fi
+
+    if [[ -n "$MAC_DNS_NAME" ]]; then
+      add_result "Tailscale" "PASS" "Mac MagicDNS name: ${MAC_DNS_NAME}" ""
+    else
+      add_result "Tailscale" "WARN" "Mac MagicDNS name not found" "check: tailscale status --json"
+    fi
+
+    if (( ! PC_FOUND )); then
+      add_result "Tailscale" "WARN" "PC (${PC_HOST}) not in tailnet peer list" "check the PC is signed into this tailnet"
+    elif (( PC_ONLINE )); then
+      add_result "Tailscale" "PASS" "PC (${PC_HOST}) is online"
+    else
+      add_result "Tailscale" "FAIL" "PC (${PC_HOST}) is offline" "wake the gaming PC and confirm Tailscale is running there"
+    fi
+  fi
+fi
+
+PC_REACHABLE=$(( MAC_TS_UP && PC_ONLINE ))
+
+# ---------------------------------------------------------------------------
+# PC backends -- only probed if the peer is online, else WARN/skip.
+# ---------------------------------------------------------------------------
+if (( ! PC_REACHABLE )); then
+  add_result "PC backends" "WARN" "skipped (PC not reachable on Tailscale)" "fix the Tailscale check above first"
+else
+  # llama-server /health
+  LLAMA_HEALTH_BODY=$(mktemp)
+  LLAMA_HTTP_CODE=$(curl -s -m "$TIMEOUT" -o "$LLAMA_HEALTH_BODY" -w '%{http_code}' "${LLAMA_URL}/health" 2>/dev/null)
+  LLAMA_UP=0
+  if [[ "$LLAMA_HTTP_CODE" == "200" ]] && grep -q "ok" "$LLAMA_HEALTH_BODY" 2>/dev/null; then
+    LLAMA_UP=1
+  fi
+  rm -f "$LLAMA_HEALTH_BODY"
+
+  if (( LLAMA_UP )); then
+    add_result "PC backends" "PASS" "llama-server /health (${LLAMA_URL})"
+
+    MODELS_RAW=$(curl -s -m "$TIMEOUT" "${LLAMA_URL}/v1/models" 2>/dev/null)
+    # Match against the already-captured variable rather than piping into
+    # grep -q: under this zsh's pipefail, a live pipe into `grep -q` can
+    # report the pipeline as failed if grep exits (matched) before the
+    # writer finishes, via SIGPIPE. Matching a variable sidesteps that.
+    if [[ -n "$MODELS_RAW" ]] && [[ "$MODELS_RAW" == *"qwen3.6-coder"* ]]; then
+      add_result "PC backends" "PASS" "llama-server model list includes qwen3.6-coder"
+    else
+      add_result "PC backends" "WARN" "qwen3.6-coder not in llama-server /v1/models" "check what's loaded: ssh the PC and run status.ps1, or see pc/README.md"
+    fi
+  else
+    add_result "PC backends" "FAIL" "llama-server /health (${LLAMA_URL})" "unreachable or unhealthy"
+  fi
+
+  # Ollama /api/version and /api/ps
+  OLLAMA_UP=0
+  if curl -s -m "$TIMEOUT" -o /dev/null "${OLLAMA_URL}/api/version" 2>/dev/null; then
+    OLLAMA_UP=1
+    add_result "PC backends" "PASS" "Ollama /api/version (${OLLAMA_URL})"
+
+    PS_RAW=$(curl -s -m "$TIMEOUT" "${OLLAMA_URL}/api/ps" 2>/dev/null)
+    PS_MODELS=$(echo "$PS_RAW" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+    names = [m.get("name", m.get("model", "?")) for m in data.get("models", [])]
+    print(", ".join(names) if names else "")
+except Exception:
+    print("")
+' 2>/dev/null)
+    if [[ -n "$PS_MODELS" ]]; then
+      add_result "PC backends" "PASS" "Ollama loaded: ${PS_MODELS}"
+    else
+      add_result "PC backends" "WARN" "Ollama has no model loaded" "it loads on first request; fine if nothing has hit it yet"
+    fi
+  else
+    add_result "PC backends" "FAIL" "Ollama /api/version (${OLLAMA_URL})" "unreachable"
+  fi
+
+  # Combined-state hints per the spec
+  if (( ! LLAMA_UP && OLLAMA_UP )); then
+    add_result "PC backends" "WARN" "llama-server is down but Ollama is up" "server paused; run llama-resume.cmd on the PC, or use LOCAL_AGENT_BACKEND=ollama"
+  elif (( ! LLAMA_UP && ! OLLAMA_UP )); then
+    add_result "PC backends" "FAIL" "both servers are down" "PC is up but both servers are down"
+  fi
+
+  # SSH port 22 on the PC
+  # -G is the TCP connect timeout on macOS/BSD nc; -w alone only bounds a
+  # read/idle wait, not the initial connect, and an unroutable/black-holed
+  # host can otherwise stall for the OS's default SYN retry window (75s+).
+  if nc -z -G3 -w3 "$PC_HOST" 22 2>/dev/null; then
+    add_result "PC backends" "PASS" "PC SSH port 22 reachable"
+  else
+    add_result "PC backends" "WARN" "PC SSH port 22 not reachable" "needed for pc/ scripts and manual server control; check sshd on the PC"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Profile: ~/.claude-local
+# ---------------------------------------------------------------------------
+LOCAL_CFG="$HOME/.claude-local"
+CLAUDE_CFG="$HOME/.claude"
+
+if [[ -d "$LOCAL_CFG" ]]; then
+  add_result "Profile" "PASS" "~/.claude-local exists"
+else
+  add_result "Profile" "FAIL" "~/.claude-local missing" "run: ./install.sh"
+fi
+
+if [[ -f "$LOCAL_CFG/CLAUDE.md" ]]; then
+  add_result "Profile" "PASS" "CLAUDE.md present"
+else
+  add_result "Profile" "FAIL" "CLAUDE.md missing" "run: bin/sync-profile"
+fi
+
+if [[ -f "$LOCAL_CFG/settings.json" ]]; then
+  add_result "Profile" "PASS" "settings.json present"
+else
+  add_result "Profile" "FAIL" "settings.json missing" "run: bin/sync-profile or ./install.sh"
+fi
+
+for sub in agents commands skills; do
+  local_count=0
+  claude_count=0
+  [[ -d "$LOCAL_CFG/$sub" ]] && local_count=$(ls -1 "$LOCAL_CFG/$sub" 2>/dev/null | wc -l | tr -d ' ')
+  [[ -d "$CLAUDE_CFG/$sub" ]] && claude_count=$(ls -1 "$CLAUDE_CFG/$sub" 2>/dev/null | wc -l | tr -d ' ')
+  if [[ "$local_count" == "$claude_count" ]]; then
+    add_result "Profile" "PASS" "${sub}/: ${local_count} (matches ~/.claude)"
+  else
+    add_result "Profile" "WARN" "${sub}/: ${local_count} local vs ${claude_count} in ~/.claude" "run: bin/sync-profile"
+  fi
+done
+
+# Curated plugin count vs WANTED_PLUGINS read from sync-profile itself
+WANTED_COUNT=0
+if [[ -f "$SYNC_PROFILE" ]]; then
+  WANTED_COUNT=$(sed -n '/^WANTED_PLUGINS=(/,/^)/p' "$SYNC_PROFILE" | grep -c '@')
+fi
+
+INSTALLED_PLUGIN_COUNT=$(CLAUDE_CONFIG_DIR="$LOCAL_CFG" claude plugin list 2>/dev/null | grep -c '@' || echo 0)
+
+if (( WANTED_COUNT == 0 )); then
+  add_result "Profile" "WARN" "could not read WANTED_PLUGINS from sync-profile" "check bin/sync-profile exists at ${SYNC_PROFILE}"
+elif (( INSTALLED_PLUGIN_COUNT >= WANTED_COUNT )); then
+  add_result "Profile" "PASS" "plugins: ${INSTALLED_PLUGIN_COUNT} installed (curated set is ${WANTED_COUNT})"
+else
+  add_result "Profile" "WARN" "plugins: ${INSTALLED_PLUGIN_COUNT} installed, curated set is ${WANTED_COUNT}" "run: bin/sync-profile"
+fi
+
+if command -v claude >/dev/null 2>&1; then
+  CLAUDE_VERSION="$(claude --version 2>/dev/null)"
+  add_result "Profile" "PASS" "claude --version: ${CLAUDE_VERSION}"
+else
+  add_result "Profile" "FAIL" "claude CLI not found on PATH" "install Claude Code"
+fi
+
+SYMLINK_TARGET="$HOME/.local/bin/claude-local"
+if [[ -L "$SYMLINK_TARGET" ]]; then
+  RESOLVED="$(readlink "$SYMLINK_TARGET")"
+  if [[ "$RESOLVED" == "$REPO/bin/claude-local" ]]; then
+    add_result "Profile" "PASS" "~/.local/bin/claude-local -> repo (correct)"
+  else
+    add_result "Profile" "WARN" "~/.local/bin/claude-local points elsewhere: ${RESOLVED}" "run: ./install.sh"
+  fi
+else
+  add_result "Profile" "FAIL" "~/.local/bin/claude-local is not a symlink" "run: ./install.sh"
+fi
+
+# ---------------------------------------------------------------------------
+# Mac
+# ---------------------------------------------------------------------------
+if curl -s -m "$TIMEOUT" -o /dev/null "http://127.0.0.1:11434/api/version" 2>/dev/null; then
+  add_result "Mac" "PASS" "local Ollama reachable (127.0.0.1:11434)"
+else
+  add_result "Mac" "WARN" "local Ollama not reachable (127.0.0.1:11434)" "optional, only used by the router's small model; start with: ollama serve"
+fi
+
+if command -v ollama >/dev/null 2>&1; then
+  # Capture first, then grep a herestring rather than piping `ollama list`
+  # straight into `grep -q` -- see the note above the qwen3.6-coder check
+  # for why a live pipe into grep -q is unreliable under this zsh's
+  # pipefail.
+  OLLAMA_LIST_OUT=$(ollama list 2>/dev/null)
+  if grep -q "^local-small" <<< "$OLLAMA_LIST_OUT"; then
+    add_result "Mac" "PASS" "local-small model exists in ollama list"
+  else
+    add_result "Mac" "WARN" "local-small not found in ollama list" "optional; pull/create it if the router needs it"
+  fi
+else
+  add_result "Mac" "WARN" "local-small not found in ollama list" "optional; pull/create it if the router needs it"
+fi
+
+if command -v tmux >/dev/null 2>&1; then
+  add_result "Mac" "PASS" "tmux installed"
+else
+  add_result "Mac" "FAIL" "tmux not installed" "run: brew install tmux"
+fi
+
+if nc -z -G3 -w3 127.0.0.1 22 2>/dev/null; then
+  add_result "Mac" "PASS" "Remote Login on (127.0.0.1:22 reachable)"
+else
+  add_result "Mac" "WARN" "Remote Login off (127.0.0.1:22 not reachable)" "needed for phone SSH; System Settings > General > Sharing > Remote Login, or: sudo tailscale set --ssh"
+fi
+
+if [[ -f "$HOME/.ssh/authorized_keys" ]]; then
+  add_result "Mac" "PASS" "~/.ssh/authorized_keys exists"
+else
+  add_result "Mac" "WARN" "~/.ssh/authorized_keys missing" "needed for phone SSH; see docs/mobile.md or run: claude-local-mobile-setup"
+fi
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+if (( JSON_MODE )); then
+  python3 - "$OVERALL_FAIL" <<PYEOF
+import json, sys
+
+overall_fail = int(sys.argv[1])
+rows = []
+raw = """$(printf '%s\n' "${RESULTS[@]}")"""
+for line in raw.splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("\t")
+    while len(parts) < 4:
+        parts.append("")
+    group, status, label, hint = parts[0], parts[1], parts[2], parts[3]
+    rows.append({"group": group, "status": status, "label": label, "hint": hint})
+
+out = {
+    "checks": rows,
+    "summary": "FAIL" if overall_fail else "PASS",
+}
+print(json.dumps(out, indent=2))
+PYEOF
+else
+  CURRENT_GROUP=""
+  for row in "${RESULTS[@]}"; do
+    IFS=$'\t' read -r group chk_status label hint <<< "$row"
+    if [[ "$group" != "$CURRENT_GROUP" ]]; then
+      [[ -n "$CURRENT_GROUP" ]] && echo
+      echo "== ${group} =="
+      CURRENT_GROUP="$group"
+    fi
+    if [[ -n "$hint" ]]; then
+      printf "  [%s] %s -- %s\n" "$chk_status" "$label" "$hint"
+    else
+      printf "  [%s] %s\n" "$chk_status" "$label"
+    fi
+  done
+  echo
+  if (( OVERALL_FAIL )); then
+    echo "Summary: FAIL -- one or more checks failed, see above."
+  else
+    echo "Summary: PASS -- no failures (WARNs may still need attention)."
+  fi
+fi
+
+exit $OVERALL_FAIL

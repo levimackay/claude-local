@@ -101,5 +101,5 @@ New-NetFirewallRule `
 Write-Host "Firewall rule '$FirewallRuleName' created: allows inbound TCP $Port from $AllowedRemoteRange only (Tailscale CGNAT range)."
 
 Write-Host ""
-Write-Host "Done. The task will start at next logon. To start it now without logging off:" -ForegroundColor Green
+Write-Host "Done. The task is registered. Start it with llama-resume.cmd on the PC, or from PowerShell:" -ForegroundColor Green
 Write-Host "  Start-ScheduledTask -TaskName '$TaskName'"

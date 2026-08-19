@@ -12,6 +12,9 @@ mkdir -p "$CFG" "$BIN"
 ln -sf "$REPO/bin/claude-local" "$BIN/claude-local"
 ln -sf "$REPO/bin/claude-local-session" "$BIN/claude-local-session"
 ln -sf "$REPO/bin/claude-local-mobile-setup" "$BIN/claude-local-mobile-setup"
+ln -sf "$REPO/bin/claude-local-router" "$BIN/claude-local-router"
+ln -sf "$REPO/bin/claude-local-router-stop" "$BIN/claude-local-router-stop"
+ln -sf "$REPO/bin/claude-local-doctor" "$BIN/claude-local-doctor"
 
 # Plain `cp -n` exits non-zero on BSD/macOS cp when the destination already
 # exists (GNU cp exits 0). Under `set -e` that made this script fail on
@@ -24,6 +27,9 @@ echo "installed:"
 echo "  $BIN/claude-local -> $REPO/bin/claude-local"
 echo "  $BIN/claude-local-session -> $REPO/bin/claude-local-session"
 echo "  $BIN/claude-local-mobile-setup -> $REPO/bin/claude-local-mobile-setup"
+echo "  $BIN/claude-local-router -> $REPO/bin/claude-local-router"
+echo "  $BIN/claude-local-router-stop -> $REPO/bin/claude-local-router-stop"
+echo "  $BIN/claude-local-doctor -> $REPO/bin/claude-local-doctor"
 echo "  $CFG/{settings,empty-mcp}.json  (existing files left alone)"
 echo
 case ":$PATH:" in

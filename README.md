@@ -162,7 +162,7 @@ What runs:
       --alias qwen3.6-coder ^
       -ngl 99 --n-cpu-moe 15 ^
       --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 ^
-      -c 65536 --jinja --load-mode none ^
+      -c 65536 --jinja --load-mode none -ub 1024 ^
       --chat-template-kwargs {"enable_thinking":false} ^
       --host 100.68.16.117 --port 8080 --metrics -np 1
 
@@ -182,17 +182,27 @@ Tuning done 2026-08-19:
 
 15 is the floor; anything lower spills into shared memory.
 
+Sweep of 2026-08-19 (bench/sweep.py, results in bench/results/): thread
+pinning (-t 8, -t 16, split), smaller batches, f16 KV at moe 17/18, q4 V
+cache, cache-reuse, moe 16/17 and busy-polling all landed within noise or
+worse. The one win was `-ub 1024`: prefill 839 to 1085 tok/s at 4k and 598
+to 750 tok/s at 48k, decode unchanged, about 16 s less time to first token
+on a 48k prompt. `-ub 2048 -b 4096` was slightly worse and used more VRAM.
+`-ub 1024` and `--load-mode none` are now baked into pc/run-model.cmd so
+the baseline cannot lose them again.
+
 ## Performance (llama backend)
 
-Measured 2026-08-19 with `bench/bench.py`:
+Measured 2026-08-19 with `bench/bench.py`, final config:
 
-    decode           36 tok/s at 4k prompt, 33 tok/s at 48k prompt
-    prefill          871 tok/s at 4k, 612 tok/s at 48k
-    first message    about 28 s for a fresh Claude Code session (16k system prompt)
+    decode           32 tok/s at 4k prompt, 29 tok/s at 48k prompt
+    prefill          1085 tok/s at 4k, 750 tok/s at 48k
+    full profile     21k prompt tokens on the first turn (97 skills, 12 plugins)
+    first message    about 25 s for a fresh Claude Code session (21k prompt)
     later messages   prompt cache hits, a few seconds
     tool calls       6/6 structured on both /v1/chat/completions and /v1/messages
     single-file fix  6 turns, 47 s, scope clean, tests pass
-    two-module fix   8 turns, 66 s, scope clean, tests pass
+    two-module fix   8 turns, 66 s direct, 74 s through the router, scope clean, tests pass
 
 For comparison gpt-oss-cc:20b on Ollama does the single-file fix in about
 53 s and struggles with the two-module task. The llama backend trades a

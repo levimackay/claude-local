@@ -216,3 +216,21 @@ tune" section, which currently states 15 as the floor.
 Do not commit any of this automatically -- promoting a winner is a
 deliberate config change to the production server, not a byproduct of
 running the sweep.
+
+## Run of 2026-08-19
+
+Twelve experiments in short mode, results in results/sweep-20260819T192933Z.jsonl.
+Two caveats about that run. The sweep's notion of baseline (extra_args empty)
+dropped `--load-mode none`, which at the time only lived in the EXTRA_ARGS
+environment variable, so every experiment was measured against the mmap-on
+config (about 31 tok/s decode, 370 tok/s prefill at 4k) and the server was
+left in that state until it was restored by hand. Both flags are now baked
+into pc/run-model.cmd, so an empty extra_args really is the production
+baseline. Second, the VRAM parse failed on every row (status.ps1 output
+over ssh starts with the PowerShell banner), so `spill` reads true for all of
+them and should be ignored for that run.
+
+Outcome: `-ub 1024` was the only change worth keeping (prefill +28 percent
+at 4k, +25 percent at 48k, decode unchanged, confirmed in a clean A/B with
+mmap off). It is now in the defaults. Everything else was within noise or
+slower; thread pinning in particular was clearly worse.

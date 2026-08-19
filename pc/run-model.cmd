@@ -91,7 +91,7 @@ if defined EXTRA_ARGS echo Extra args:
   --alias %ALIAS% ^
   -ngl 99 --n-cpu-moe %N_CPU_MOE% ^
   --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 ^
-  -c %CTX% --jinja ^
+  -c %CTX% --jinja --load-mode none -ub 1024 ^
   --host %HOST% --port %PORT% ^
   --metrics -np 1 %THINK_ARGS% %EXTRA_ARGS% >> "%LOG_FILE%" 2>&1
 

@@ -55,7 +55,13 @@ SSH_NOISE='post-quantum|store now|openssh.com/pq|^\*\*'
 
 # Build the PowerShell command: stop the task/process, setx the tuning vars,
 # start the task again. Each env pair gets its own setx call.
-SETX_CMDS="setx N_CPU_MOE $N | Out-Null; setx EXTRA_ARGS '$EXTRA' | Out-Null;"
+# setx refuses an empty value and silently leaves the old one in place, so an
+# empty EXTRA_ARGS is cleared through .NET instead.
+if [[ -z "$EXTRA" ]]; then
+  SETX_CMDS="setx N_CPU_MOE $N | Out-Null; [Environment]::SetEnvironmentVariable('EXTRA_ARGS', \$null, 'User');"
+else
+  SETX_CMDS="setx N_CPU_MOE $N | Out-Null; setx EXTRA_ARGS '$EXTRA' | Out-Null;"
+fi
 if [[ -n "$ENV_PAIRS" ]]; then
   for pair in ${(z)ENV_PAIRS}; do
     key="${pair%%=*}"

@@ -1,0 +1,196 @@
+#!/usr/bin/env zsh
+# Populate ~/.claude-local from ~/.claude, curated for a 64k-context local
+# model. Idempotent: safe to re-run any time ~/.claude changes.
+#
+# Never touches ~/.claude, ~/.claude.json, or the keychain -- read-only on
+# the source side, and claude-local keeps working with zero Anthropic
+# credentials either way.
+#
+# Env overrides:
+#   SYNC_INCLUDE_DESIGN_SKILLS=1   force the ~70 pure visual-style skills
+#                                  into skills/ instead of skills-optional/
+#                                  (blows the token budget -- see docs/local-profile.md)
+
+set -euo pipefail
+
+SRC="$HOME/.claude"
+DST="$HOME/.claude-local"
+
+if [[ ! -d "$SRC" ]]; then
+  print -u2 "sync-profile: $SRC not found, nothing to sync from"
+  exit 1
+fi
+
+mkdir -p "$DST" "$DST/agents" "$DST/commands" "$DST/skills" "$DST/skills-optional"
+
+# ---------------------------------------------------------------------------
+# 1. CLAUDE.md -- copy, then append local-model operating notes. Never
+#    remove or rewrite the user's own content.
+# ---------------------------------------------------------------------------
+cp "$SRC/CLAUDE.md" "$DST/CLAUDE.md"
+cat >> "$DST/CLAUDE.md" <<'EOF'
+
+# Local model notes
+
+This session is running on a local model (Qwen3.6-35B-A3B via llama-server
+on the gaming PC), not the hosted Claude API. Two things follow from that:
+
+- The context window is 64k tokens, far smaller than normal. Keep answers
+  short. Prefer `grep`/targeted `Read` with line ranges over reading whole
+  files. Avoid re-reading files you already have the contents of. Summarize
+  instead of quoting large blocks back.
+- `/remote-control` and other cloud-dependent features are unavailable --
+  this session has no Anthropic credentials and talks only to the local
+  server over Tailscale.
+EOF
+
+# ---------------------------------------------------------------------------
+# 2. agents/ -- copy all, they're small
+# ---------------------------------------------------------------------------
+rsync -a --delete "$SRC/agents/" "$DST/agents/"
+
+# ---------------------------------------------------------------------------
+# 3. commands/ -- copy all
+# ---------------------------------------------------------------------------
+rsync -a --delete "$SRC/commands/" "$DST/commands/"
+
+# ---------------------------------------------------------------------------
+# 4. skills/ -- split into three buckets:
+#      CORE   : genuinely useful, always synced into skills/
+#      MISC   : real tools but off-topic for a coding fallback (video
+#                authoring, Codex-only) -- synced into skills-optional/
+#      REST   : ~70 pure visual-style skills (bento, brutalism, cafe, ...) --
+#                synced into skills-optional/ by default; only promoted into
+#                skills/ if SYNC_INCLUDE_DESIGN_SKILLS=1, because measurement
+#                showed they blow the 28k token budget. See docs/local-profile.md.
+# ---------------------------------------------------------------------------
+CORE_SKILLS=(graphify design-taste-frontend awesome-design-md web-design-guidelines playwright-cli)
+MISC_SKILLS=(image-to-code remotion-best-practices remotion-captions remotion-create
+             remotion-docs remotion-interactivity remotion-maps remotion-markup
+             remotion-multimedia remotion-render remotion-saas remotion-studio
+             remotion-upgrade)
+
+rm -rf "$DST/skills" "$DST/skills-optional"
+mkdir -p "$DST/skills" "$DST/skills-optional"
+
+for d in "$SRC"/skills/*/; do
+  name="${d:t:h}"
+  name="${d%/}"; name="${name:t}"
+  is_core=0
+  for c in "${CORE_SKILLS[@]}"; do [[ "$name" == "$c" ]] && is_core=1; done
+  is_misc=0
+  for m in "${MISC_SKILLS[@]}"; do [[ "$name" == "$m" ]] && is_misc=1; done
+
+  if (( is_core )); then
+    rsync -a "$d" "$DST/skills/$name/"
+  elif (( is_misc )); then
+    rsync -a "$d" "$DST/skills-optional/$name/"
+    echo "off-topic for a local coding fallback (video authoring / Codex-only), enable by hand if needed" \
+      > "$DST/skills-optional/$name/.why-optional"
+  else
+    # pure visual-style skill
+    if [[ "${SYNC_INCLUDE_DESIGN_SKILLS:-0}" == "1" ]]; then
+      rsync -a "$d" "$DST/skills/$name/"
+    else
+      rsync -a "$d" "$DST/skills-optional/$name/"
+      echo "visual-style skill; excluded by default, its description alone costs prompt budget across ~70 of these -- see docs/local-profile.md" \
+        > "$DST/skills-optional/$name/.why-optional"
+    fi
+  fi
+done
+
+# ---------------------------------------------------------------------------
+# 5. settings.json -- merge curated. Preserve an existing ~/.claude-local
+#    settings.json's own permissions.allow entries (union, de-duplicated)
+#    rather than clobbering them.
+# ---------------------------------------------------------------------------
+python3 - "$SRC/settings.json" "$DST/settings.json" <<'PYEOF'
+import json, sys, os
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+
+with open(src_path) as f:
+    src = json.load(f)
+
+dst = {}
+if os.path.exists(dst_path):
+    with open(dst_path) as f:
+        try:
+            dst = json.load(f)
+        except json.JSONDecodeError:
+            dst = {}
+
+src_allow = src.get("permissions", {}).get("allow", [])
+dst_allow = dst.get("permissions", {}).get("allow", [])
+merged_allow = sorted(set(src_allow) | set(dst_allow))
+
+settings_local_path = os.path.join(os.path.dirname(src_path), "settings.local.json")
+if os.path.exists(settings_local_path):
+    with open(settings_local_path) as f:
+        local = json.load(f)
+    merged_allow = sorted(set(merged_allow) | set(local.get("permissions", {}).get("allow", [])))
+
+out = {
+    "includeCoAuthoredBy": False,
+    "permissions": {
+        "allow": merged_allow,
+        "defaultMode": "acceptEdits",
+    },
+    "enabledPlugins": dst.get("enabledPlugins", {}),
+    "theme": src.get("theme", dst.get("theme", "dark-daltonized")),
+    "effortLevel": "low",
+}
+
+if "keybindings" in src:
+    out["keybindings"] = src["keybindings"]
+
+# statusLine: only carry over if present and it references a script we can copy
+sl = src.get("statusLine")
+if sl:
+    out["statusLine"] = sl
+
+with open(dst_path, "w") as f:
+    json.dump(out, f, indent=2)
+    f.write("\n")
+
+print(f"merged settings.json: {len(merged_allow)} allow entries")
+PYEOF
+
+# Copy a statusLine script if one is referenced and lives under ~/.claude/scripts
+STATUSLINE_CMD=$(python3 -c "
+import json
+try:
+    s = json.load(open('$SRC/settings.json'))
+    print(s.get('statusLine', {}).get('command', ''))
+except Exception:
+    pass
+" 2>/dev/null || true)
+
+if [[ -n "$STATUSLINE_CMD" && "$STATUSLINE_CMD" == *".claude/scripts/"* ]]; then
+  mkdir -p "$DST/scripts"
+  SCRIPT_NAME="${STATUSLINE_CMD##*/}"
+  SCRIPT_NAME="${SCRIPT_NAME%% *}"
+  if [[ -f "$SRC/scripts/$SCRIPT_NAME" ]]; then
+    cp "$SRC/scripts/$SCRIPT_NAME" "$DST/scripts/$SCRIPT_NAME"
+    chmod +x "$DST/scripts/$SCRIPT_NAME"
+    echo "copied statusLine script: $SCRIPT_NAME (path rewritten to \$HOME/.claude-local/scripts/)"
+  fi
+fi
+
+# keybindings.json, if the user has one
+if [[ -f "$SRC/keybindings.json" ]]; then
+  cp "$SRC/keybindings.json" "$DST/keybindings.json"
+fi
+
+# empty-mcp.json must exist for the --strict-mcp-config launcher flag
+if [[ ! -f "$DST/empty-mcp.json" ]]; then
+  echo '{"mcpServers": {}}' > "$DST/empty-mcp.json"
+fi
+
+echo
+echo "sync-profile: CLAUDE.md, agents/, commands/, skills/, settings.json synced."
+echo "  skills/          : $(ls "$DST/skills" | wc -l | tr -d ' ') skills"
+echo "  skills-optional/ : $(ls "$DST/skills-optional" | wc -l | tr -d ' ') skills"
+echo
+echo "Next: install curated plugins by hand (see docs/local-profile.md), then measure:"
+echo "  cd /tmp && claude-local -p \"say hi\" --output-format json"

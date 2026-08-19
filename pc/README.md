@@ -104,6 +104,40 @@ Then, over SSH, in order:
    the PowerShell `Invoke-WebRequest` alias, so the raw HTTP status and
    body are visible).
 
+## Game mode
+
+llama-server holds about 15 GB of VRAM while running (see "Tuning" numbers
+in the main `README.md`), which is enough to matter on a 16 GB card with a
+game also wanting the GPU. Three scripts, meant to be double-clicked
+locally on the PC (not run over SSH):
+
+- `llama-pause.cmd` -- before gaming. Ends the `llama-server` scheduled
+  task (so it does not auto-restart) and force-kills `llama-server.exe` if
+  it is still running. Safe to run even if the server is already stopped.
+- `llama-resume.cmd` -- after gaming. Restarts the scheduled task, then
+  polls `http://100.68.16.117:8080/health` with `curl.exe` every 3 seconds
+  for up to 90 seconds and prints when the server answers `200`, or times
+  out with a pointer to `status.ps1` / the server log.
+- `llama-status.cmd` -- a double-click wrapper around `status.ps1` for
+  checking GPU memory and server health without opening a terminal.
+
+While paused, the Mac-side `claude-local` fails cleanly: `bin/claude-local`
+checks `/health` before doing anything else and exits with a clear message
+("cannot reach llama-server", "switch backends: LOCAL_AGENT_BACKEND=ollama
+claude-local") rather than hanging or erroring deep inside Claude Code.
+
+## Deploy checklist
+
+`llama-pause.cmd`, `llama-resume.cmd`, and `llama-status.cmd` are staged in
+this repo but not yet on the PC. Next time SSH access is allowed, copy just
+these three (the full `scp -r pc/* <windows-host>:C:\llama\` above also
+covers them, but this is the targeted line if the rest of `C:\llama` is
+already up to date):
+
+```
+scp pc/llama-pause.cmd pc/llama-resume.cmd pc/llama-status.cmd <windows-host>:C:\llama\
+```
+
 ## What to tune
 
 `--n-cpu-moe` controls how many mixture-of-experts layers stay resident in

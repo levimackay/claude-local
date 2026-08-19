@@ -16,6 +16,19 @@
 #                       ollama default gpt-oss-cc:20b
 #   LOCAL_AGENT_CTX    llama default 65536
 #                       ollama default 98304
+#
+# LOCAL_AGENT_THINKING  llama backend only, default off, or on
+#   off (default): MAX_THINKING_TOKENS=0, same as always -- Claude Code
+#                  sends no thinking field (third-party provider), matching
+#                  the server's default --chat-template-kwargs
+#                  {"enable_thinking":false}.
+#   on:            leaves MAX_THINKING_TOKENS unset so Claude Code uses its
+#                  own thinking budget. Only takes effect if the server was
+#                  ALSO restarted with THINKING=1 (see run-model.cmd) --
+#                  enable_thinking is a template default set at server
+#                  launch, not something the Anthropic `thinking` field can
+#                  flip per request. See docs/thinking.md for why. This
+#                  prints a reminder rather than silently no-op'ing.
 
 BACKEND="${LOCAL_AGENT_BACKEND:-llama}"
 
@@ -60,7 +73,27 @@ llama)
   # Cap it below CTX so compaction always fires before truncation does.
   export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$(( CTX - 10000 ))
   export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
-  export MAX_THINKING_TOKENS=0
+
+  # See docs/thinking.md. Whether the model actually thinks is set by the
+  # server's launch-time --chat-template-kwargs, not by anything Claude Code
+  # sends -- this only unsets the client-side floor and reminds you the
+  # server half still needs a restart.
+  THINKING_MODE="${LOCAL_AGENT_THINKING:-off}"
+  case "$THINKING_MODE" in
+  on)
+    unset MAX_THINKING_TOKENS
+    print -u2 "claude-local: LOCAL_AGENT_THINKING=on -- this only has an effect if"
+    print -u2 "  llama-server was also restarted with THINKING=1. See docs/thinking.md."
+    ;;
+  off)
+    export MAX_THINKING_TOKENS=0
+    ;;
+  *)
+    print -u2 "claude-local: unknown LOCAL_AGENT_THINKING '${THINKING_MODE}' (expected on or off)"
+    exit 1
+    ;;
+  esac
+
   export DISABLE_TELEMETRY=1
   export DISABLE_AUTOUPDATER=1
   export DISABLE_ERROR_REPORTING=1

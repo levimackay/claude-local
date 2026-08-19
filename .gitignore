@@ -8,3 +8,4 @@ history.jsonl
 .claude.json
 .last-cleanup
 .DS_Store
+__pycache__/

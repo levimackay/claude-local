@@ -1,0 +1,79 @@
+#!/usr/bin/env zsh
+# Prints the manual steps to reach claude-local from an iPhone over
+# Tailscale. Prints only -- never flips Remote Login, Tailscale SSH, or any
+# other system setting itself. Those are yours to turn on by hand.
+
+set -uo pipefail
+
+TS_HOSTNAME="$(tailscale status --json 2>/dev/null \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' 2>/dev/null)"
+[[ -z "$TS_HOSTNAME" ]] && TS_HOSTNAME="<run: tailscale status, use the Self row's hostname>"
+
+if nc -z -w2 127.0.0.1 22 2>/dev/null; then
+  PORT22_STATE="something is answering on 127.0.0.1:22 right now"
+else
+  PORT22_STATE="nothing is answering on 127.0.0.1:22"
+fi
+
+TAILSCALE_SSH_STATE="unknown -- check with: tailscale status --json | python3 -c \"import json,sys; print(json.load(sys.stdin)['Self'].get('CapMap',{}))\""
+
+AUTH_KEYS_STATE="absent -- no phone key added yet"
+[[ -f "$HOME/.ssh/authorized_keys" ]] && AUTH_KEYS_STATE="present ($(wc -l < "$HOME/.ssh/authorized_keys" | tr -d ' ') line(s))"
+
+cat <<EOF
+claude-local phone access -- manual setup
+==========================================
+
+This prints steps only. Nothing here has been run for you.
+
+1. Turn on SSH access to this Mac. Pick ONE:
+
+   a) macOS Remote Login (System Settings > General > Sharing > Remote
+      Login, toggle on). Works over any network path to the Mac, not just
+      Tailscale, so it also depends on the Mac's normal firewall/NAT
+      keeping it off the open internet.
+
+   b) Tailscale SSH (recommended): run
+        sudo tailscale set --ssh
+      This only accepts connections that already made it onto the
+      tailnet, is gated by Tailscale ACLs rather than a password, and
+      needs no port to be open anywhere else.
+
+   Either is enough on its own; you don't need both.
+
+2. Add the phone's SSH key to this Mac.
+   On the phone, in your SSH app, generate a keypair (or use one you
+   already have), then add its public key to:
+       ~/.ssh/authorized_keys
+   on this Mac. If that file doesn't exist yet, create it with the key as
+   its only line and:
+       chmod 600 ~/.ssh/authorized_keys
+
+3. Install an SSH client on the iPhone: Termius (free tier is enough) or
+   Blink Shell (paid, has mosh, generally the best iOS terminal).
+   Add a host using this Mac's Tailscale name (see below).
+
+4. One-line command to run from the phone:
+       ssh $(whoami)@$TS_HOSTNAME -t claude-local-session
+
+   That attaches to (or creates) the "local" tmux session running
+   claude-local. Dropping the connection and reopening it runs the exact
+   same command and lands back in the same live session -- nothing is
+   lost mid-edit.
+
+   To open a specific project instead of the last one used:
+       ssh $(whoami)@$TS_HOSTNAME -t claude-local-session ~/Developer/some-repo
+
+5. Keep the Mac awake. The lid has to stay effectively "on" for the
+   session to survive -- see ~/Developer/always-moving, already installed
+   for this on this machine. Nothing to change here.
+
+Current state on this Mac (best-effort, read-only):
+   Tailscale hostname     : $TS_HOSTNAME
+   port 22                : $PORT22_STATE
+   Tailscale SSH capmap   : $TAILSCALE_SSH_STATE
+   ~/.ssh/authorized_keys : $AUTH_KEYS_STATE
+
+Full walkthrough, including what the phone screen looks like and how to
+detach/reattach: docs/mobile.md in this repo.
+EOF

@@ -10,11 +10,20 @@ BIN="$HOME/.local/bin"
 mkdir -p "$CFG" "$BIN"
 
 ln -sf "$REPO/bin/claude-local" "$BIN/claude-local"
-cp -n "$REPO/config/settings.json"  "$CFG/settings.json"
-cp -n "$REPO/config/empty-mcp.json" "$CFG/empty-mcp.json"
+ln -sf "$REPO/bin/claude-local-session" "$BIN/claude-local-session"
+ln -sf "$REPO/bin/claude-local-mobile-setup" "$BIN/claude-local-mobile-setup"
+
+# Plain `cp -n` exits non-zero on BSD/macOS cp when the destination already
+# exists (GNU cp exits 0). Under `set -e` that made this script fail on
+# every re-run once the config files existed. Test for existence instead so
+# re-running install.sh is actually a no-op, as the comment above promises.
+[[ -e "$CFG/settings.json"  ]] || cp "$REPO/config/settings.json"  "$CFG/settings.json"
+[[ -e "$CFG/empty-mcp.json" ]] || cp "$REPO/config/empty-mcp.json" "$CFG/empty-mcp.json"
 
 echo "installed:"
 echo "  $BIN/claude-local -> $REPO/bin/claude-local"
+echo "  $BIN/claude-local-session -> $REPO/bin/claude-local-session"
+echo "  $BIN/claude-local-mobile-setup -> $REPO/bin/claude-local-mobile-setup"
 echo "  $CFG/{settings,empty-mcp}.json  (existing files left alone)"
 echo
 case ":$PATH:" in

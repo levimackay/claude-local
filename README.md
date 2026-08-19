@@ -3,6 +3,10 @@
 Claude Code as a client, with inference on the gaming PC over Tailscale.
 Completely separate from the normal `claude` command.
 
+Phone access (SSH + tmux over Tailscale, so a dropped connection doesn't
+kill the session) is set up and documented in `docs/mobile.md`. Run
+`claude-local-mobile-setup` for the manual steps and current state.
+
     claude        -> Anthropic, paid subscription   (untouched)
     claude-local  -> http://100.68.16.117:8080      llama-server, Qwen3.6-35B-A3B (default)
     LOCAL_AGENT_BACKEND=ollama claude-local

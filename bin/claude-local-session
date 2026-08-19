@@ -1,0 +1,61 @@
+#!/usr/bin/env zsh
+# Attach to (or create) the tmux session that runs claude-local, so it
+# survives a phone dropping its SSH connection.
+#
+# Usage:
+#   claude-local-session [directory]
+#
+# With no argument, reuses the last directory this was run in, remembered
+# in ~/.claude-local/last-dir. First run ever defaults to $HOME.
+#
+# Meant to be run as the forced command for a phone's SSH session -- see
+# docs/mobile.md -- but works fine typed directly on the Mac too.
+
+set -euo pipefail
+
+SESSION="local"
+STATE_DIR="$HOME/.claude-local"
+LAST_DIR_FILE="$STATE_DIR/last-dir"
+
+# ${0:A} resolves the symlink at ~/.local/bin/claude-local-session back to
+# its real path in the repo, so the tmux config ships with the repo instead
+# of needing its own copy step in install.sh.
+SCRIPT_REAL="${0:A}"
+REPO="${SCRIPT_REAL:h:h}"
+TMUX_CONF="$REPO/config/tmux.conf"
+
+mkdir -p "$STATE_DIR"
+
+if ! command -v tmux >/dev/null 2>&1; then
+  print -u2 "claude-local-session: tmux not found. Install with: brew install tmux"
+  exit 1
+fi
+
+if [[ -n "${1:-}" ]]; then
+  RAW_DIR="$1"
+elif [[ -f "$LAST_DIR_FILE" ]]; then
+  RAW_DIR="$(cat "$LAST_DIR_FILE")"
+else
+  RAW_DIR="$HOME"
+fi
+
+if ! TARGET_DIR="$(cd "$RAW_DIR" 2>/dev/null && pwd)"; then
+  print -u2 "claude-local-session: no such directory: $RAW_DIR"
+  exit 1
+fi
+
+# Reattaching to an already-running session should not silently switch it
+# to a different directory, so only record last-dir when we're the ones
+# creating the session.
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+  exec tmux attach -t "$SESSION"
+fi
+
+if [[ ! -f "$TMUX_CONF" ]]; then
+  print -u2 "claude-local-session: missing tmux config at $TMUX_CONF"
+  exit 1
+fi
+
+echo "$TARGET_DIR" > "$LAST_DIR_FILE"
+
+exec tmux -f "$TMUX_CONF" new-session -s "$SESSION" -c "$TARGET_DIR" claude-local

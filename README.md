@@ -78,4 +78,83 @@ verify) completed correctly in 57 seconds.
 
 Removing these has no effect on the normal `claude` command.
 
+## Why Ollama alone wasn't enough
+
+`gpt-oss-cc:20b` is a dense 20B model. The stronger local coding models in
+this size class are mixture-of-experts instead: a large total parameter
+count with a much smaller active count per token. Qwen3.6-35B-A3B, for
+example, is about 35B total but only about 3B active per token.
+
+That shape matters for a 16GB-VRAM GPU. The efficient way to run a MoE model
+that doesn't fully fit in VRAM is to keep attention and the KV cache on the
+GPU and put the idle experts on CPU/system RAM, a per-expert split. Ollama
+doesn't do that split. When a model doesn't fit, it offloads whole layers to
+CPU instead of picking out individual expert tensors, which is a much worse
+trade for a MoE model specifically. This is a known limitation, tracked as
+an open issue on Ollama's GitHub tracker.
+
+llama.cpp's `llama-server` has a flag for exactly this: `--n-cpu-moe` keeps
+only the MoE expert tensors on CPU and puts everything else on GPU, so
+decode can run close to full GPU speed even though the whole model doesn't
+fit in VRAM.
+
+## The backend switch
+
+`claude-local` now supports two inference backends, chosen with
+`LOCAL_AGENT_BACKEND`:
+
+    claude-local                              -> llama-server (default)
+    LOCAL_AGENT_BACKEND=ollama claude-local   -> Ollama, same as before
+
+`LOCAL_AGENT_URL`, `LOCAL_AGENT_MODEL`, and `LOCAL_AGENT_CTX` override the
+defaults for whichever backend is active. The llama backend defaults to
+`http://100.68.16.117:8080`, model `qwen3.6-coder`, ctx `65536`. The ollama
+backend keeps its original defaults: `http://100.68.16.117:11434`, model
+`gpt-oss-cc:20b`, ctx `98304`.
+
+The llama backend has no self-heal step. There's no derived model to
+recreate; it just talks to whatever `llama-server` has loaded.
+
+llama-server is not deployed on the gaming PC yet. Running
+`LOCAL_AGENT_BACKEND=llama claude-local` right now fails cleanly at the
+health check with a "cannot reach llama-server" message. That's expected
+until the server is up.
+
+## llama-server launch (runs on the PC, not written yet)
+
+The planned launch command for the gaming PC:
+
+    llama-server -m C:\llama\models\Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf ^
+      --alias qwen3.6-coder ^
+      -ngl 99 --n-cpu-moe 20 ^
+      --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 ^
+      -c 65536 --jinja ^
+      --host 100.68.16.117 --port 8080
+
+`-ngl 99` puts every layer on GPU by default. `--n-cpu-moe 20` then pulls
+the MoE expert tensors for the first 20 layers back off GPU onto CPU/RAM;
+that number is a PC-side tuning knob, meant to be turned down until VRAM
+usage lands around 15GB at 64k context, and has not been tuned yet.
+`--flash-attn on` with `--cache-type-k q8_0 --cache-type-v q8_0` quantizes
+the KV cache to shrink its memory footprint. `-c 65536` sets the context
+window. `--jinja` turns on chat-template rendering, which tool calling
+needs.
+
+## Performance (llama backend)
+
+To be measured. Decode tok/s, prefill tok/s, and the 9-turn task timing are
+all pending until the PC-side server is deployed and benchmarked. That's a
+separate track of work from this change.
+
+## Undo (llama backend)
+
+Nothing extra is installed on the Mac for this backend beyond the script
+edit, so undoing it is either:
+
+    LOCAL_AGENT_BACKEND=ollama claude-local
+
+or, if the PC-side llama-server is ever removed entirely, there's nothing
+left to clean up on the Mac. No derived model, no extra config dir; the
+same `~/.claude-local` isolation covers both backends.
+
 **Last updated:** 2026-08-19 10:07 MDT

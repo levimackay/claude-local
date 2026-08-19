@@ -6,54 +6,120 @@
 #     credentials, plugins, MCP servers or global CLAUDE.md are involved
 #   - the normal `claude` command and your paid subscription are untouched
 #
-# Override with env vars:
-#   LOCAL_AGENT_URL    default http://100.68.16.117:11434
-#   LOCAL_AGENT_MODEL  default gpt-oss-cc:20b
-#   LOCAL_AGENT_CTX    default 98304
+# Backend select:
+#   LOCAL_AGENT_BACKEND  default llama, or ollama
+#
+# Override with env vars (defaults depend on which backend is active):
+#   LOCAL_AGENT_URL    llama default http://100.68.16.117:8080
+#                       ollama default http://100.68.16.117:11434
+#   LOCAL_AGENT_MODEL  llama default qwen3.6-coder
+#                       ollama default gpt-oss-cc:20b
+#   LOCAL_AGENT_CTX    llama default 65536
+#                       ollama default 98304
 
-OLLAMA_URL="${LOCAL_AGENT_URL:-http://100.68.16.117:11434}"
-MODEL="${LOCAL_AGENT_MODEL:-gpt-oss-cc:20b}"
-BASE_MODEL="gpt-oss:20b"
-CTX="${LOCAL_AGENT_CTX:-98304}"
+BACKEND="${LOCAL_AGENT_BACKEND:-llama}"
 
-if ! curl -s -o /dev/null -m 5 "${OLLAMA_URL}/api/version"; then
-  print -u2 "claude-local: cannot reach Ollama at ${OLLAMA_URL}"
-  print -u2 "  check the gaming PC is awake and Tailscale is up:  tailscale status"
+case "$BACKEND" in
+llama)
+  URL="${LOCAL_AGENT_URL:-http://100.68.16.117:8080}"
+  MODEL="${LOCAL_AGENT_MODEL:-qwen3.6-coder}"
+  CTX="${LOCAL_AGENT_CTX:-65536}"
+
+  HEALTH_BODY=$(mktemp)
+  HTTP_CODE=$(curl -s -m 5 -o "$HEALTH_BODY" -w '%{http_code}' "${URL}/health")
+  HEALTHY=0
+  if [[ "$HTTP_CODE" == "200" ]] && grep -q "ok" "$HEALTH_BODY"; then
+    HEALTHY=1
+  fi
+  rm -f "$HEALTH_BODY"
+
+  if [[ "$HTTP_CODE" != "200" ]]; then
+    print -u2 "claude-local: cannot reach llama-server at ${URL}"
+    print -u2 "  check the gaming PC is awake and Tailscale is up:  tailscale status"
+    print -u2 "  or switch backends:  LOCAL_AGENT_BACKEND=ollama claude-local"
+    exit 1
+  fi
+  if (( ! HEALTHY )); then
+    print -u2 "claude-local: llama-server at ${URL} responded but is not healthy"
+    print -u2 "  or switch backends:  LOCAL_AGENT_BACKEND=ollama claude-local"
+    exit 1
+  fi
+
+  export CLAUDE_CONFIG_DIR="$HOME/.claude-local"
+  export ANTHROPIC_BASE_URL="$URL"
+  export ANTHROPIC_AUTH_TOKEN="llama"
+  export ANTHROPIC_MODEL="$MODEL"
+  export ANTHROPIC_SMALL_FAST_MODEL="$MODEL"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
+  unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+
+  # Claude Code assumes a 200k window for unrecognized models and would not
+  # auto-compact until then -- but llama-server hard-truncates at -c, silently.
+  # Cap it below CTX so compaction always fires before truncation does.
+  export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$(( CTX - 10000 ))
+  export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
+  export MAX_THINKING_TOKENS=0
+  export DISABLE_TELEMETRY=1
+  export DISABLE_AUTOUPDATER=1
+  export DISABLE_ERROR_REPORTING=1
+  export DISABLE_NON_ESSENTIAL_MODEL_CALLS=1
+  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  ;;
+
+ollama)
+  OLLAMA_URL="${LOCAL_AGENT_URL:-http://100.68.16.117:11434}"
+  MODEL="${LOCAL_AGENT_MODEL:-gpt-oss-cc:20b}"
+  BASE_MODEL="gpt-oss:20b"
+  CTX="${LOCAL_AGENT_CTX:-98304}"
+
+  if ! curl -s -o /dev/null -m 5 "${OLLAMA_URL}/api/version"; then
+    print -u2 "claude-local: cannot reach Ollama at ${OLLAMA_URL}"
+    print -u2 "  check the gaming PC is awake and Tailscale is up:  tailscale status"
+    print -u2 "  or switch backends:  LOCAL_AGENT_BACKEND=llama claude-local"
+    exit 1
+  fi
+
+  # Self-heal: the whole point of the derived model is a large num_ctx. Ollama's
+  # default is 4096, which silently truncates Claude Code's ~16k-token system
+  # prompt and makes the agent answer questions it never actually received.
+  if [[ "$MODEL" == "gpt-oss-cc:20b" ]] \
+     && ! curl -s -m 10 "${OLLAMA_URL}/api/tags" | grep -q "\"$MODEL\""; then
+    print -u2 "claude-local: ${MODEL} missing on the server, creating it (num_ctx=${CTX})..."
+    curl -s -m 300 "${OLLAMA_URL}/api/create" \
+      -d "{\"model\":\"${MODEL}\",\"from\":\"${BASE_MODEL}\",\"parameters\":{\"num_ctx\":${CTX},\"temperature\":0.6}}" \
+      | tail -1
+  fi
+
+  export CLAUDE_CONFIG_DIR="$HOME/.claude-local"
+  export ANTHROPIC_BASE_URL="$OLLAMA_URL"
+  export ANTHROPIC_AUTH_TOKEN="ollama"
+  export ANTHROPIC_MODEL="$MODEL"
+  export ANTHROPIC_SMALL_FAST_MODEL="$MODEL"
+  export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
+  export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
+  export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
+  unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+
+  # Claude Code assumes a 200k window for unrecognized models and would not
+  # auto-compact until then -- but Ollama hard-truncates at num_ctx, silently.
+  # Cap it below CTX so compaction always fires before truncation does.
+  export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$(( CTX - 10000 ))
+  export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
+  export MAX_THINKING_TOKENS=0
+  export DISABLE_TELEMETRY=1
+  export DISABLE_AUTOUPDATER=1
+  export DISABLE_ERROR_REPORTING=1
+  export DISABLE_NON_ESSENTIAL_MODEL_CALLS=1
+  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  ;;
+
+*)
+  print -u2 "claude-local: unknown LOCAL_AGENT_BACKEND '${BACKEND}' (expected llama or ollama)"
   exit 1
-fi
-
-# Self-heal: the whole point of the derived model is a large num_ctx. Ollama's
-# default is 4096, which silently truncates Claude Code's ~16k-token system
-# prompt and makes the agent answer questions it never actually received.
-if [[ "$MODEL" == "gpt-oss-cc:20b" ]] \
-   && ! curl -s -m 10 "${OLLAMA_URL}/api/tags" | grep -q "\"$MODEL\""; then
-  print -u2 "claude-local: ${MODEL} missing on the server, creating it (num_ctx=${CTX})..."
-  curl -s -m 300 "${OLLAMA_URL}/api/create" \
-    -d "{\"model\":\"${MODEL}\",\"from\":\"${BASE_MODEL}\",\"parameters\":{\"num_ctx\":${CTX},\"temperature\":0.6}}" \
-    | tail -1
-fi
-
-export CLAUDE_CONFIG_DIR="$HOME/.claude-local"
-export ANTHROPIC_BASE_URL="$OLLAMA_URL"
-export ANTHROPIC_AUTH_TOKEN="ollama"
-export ANTHROPIC_MODEL="$MODEL"
-export ANTHROPIC_SMALL_FAST_MODEL="$MODEL"
-export ANTHROPIC_DEFAULT_HAIKU_MODEL="$MODEL"
-export ANTHROPIC_DEFAULT_SONNET_MODEL="$MODEL"
-export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
-unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
-
-# Claude Code assumes a 200k window for unrecognized models and would not
-# auto-compact until then -- but Ollama hard-truncates at num_ctx, silently.
-# Cap it below CTX so compaction always fires before truncation does.
-export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$(( CTX - 10000 ))
-export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
-export MAX_THINKING_TOKENS=0
-export DISABLE_TELEMETRY=1
-export DISABLE_AUTOUPDATER=1
-export DISABLE_ERROR_REPORTING=1
-export DISABLE_NON_ESSENTIAL_MODEL_CALLS=1
-export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+  ;;
+esac
 
 exec claude \
   --model "$MODEL" \

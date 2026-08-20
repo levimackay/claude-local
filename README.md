@@ -237,4 +237,4 @@ The three most common fixes, in order of likelihood:
    plugins compared to `~/.claude`). Run `bin/sync-profile` from this repo,
    or `./install.sh`, which calls it as its last step.
 
-**Last updated:** 2026-08-19 10:07 MDT
+**Last updated:** 2026-08-20 07:11 MDT

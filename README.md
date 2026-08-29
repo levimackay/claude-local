@@ -240,5 +240,3 @@ The three most common fixes, in order of likelihood:
 ## License
 
 Proprietary. All rights reserved.
-
-**Last updated:** 2026-08-29 11:47 PDT

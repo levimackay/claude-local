@@ -153,6 +153,35 @@ class TestCheck(Base):
         self.assertNotIn("line24", out)
         self.assertEqual(out.count("    line"), 15)
 
+    def test_control_characters_are_stripped(self):
+        log = "before\x1b[2Jafter\rtail\x07"
+        self.make_run("2026-12-03_0100", [("bad", "failed (exit 1)", "0m30s", "sum\x1b]0;title\x07mary")],
+                      files={"bad/log.txt": log, "bad/na\x1bme.md": "x"})
+        _, out = self.out(["check"])
+        self.assertIn("| sum?]0;title?mary", out)
+        self.assertIn("    before?[2Jafter", out)
+        self.assertIn("    tail?", out)
+        self.assertIn("na?me.md (1 B)", out)
+        for ch in ("\x1b", "\r", "\x07"):
+            self.assertNotIn(ch, out)
+
+    def test_job_name_cannot_leave_the_run_folder(self):
+        write(self.home / "outside" / "log.txt", "SECRET")
+        write(self.home / "outside" / "private.md", "x")
+        self.make_run("2026-12-03_0100", [("../../outside", "failed (exit 1)", "0m30s", "-")])
+        _, out = self.out(["check"])
+        self.assertIn("job ../../outside: failed (exit 1)", out)
+        self.assertIn("files: none", out)
+        self.assertNotIn("SECRET", out)
+        self.assertNotIn("private.md", out)
+
+    def test_mark_rejects_names_outside_runs(self):
+        self.make_run("2026-12-03_0100", [("a", "ok", "1m00s", "s")])
+        (self.home / "outside").mkdir()
+        code, _ = self.out(["mark", "../outside"])
+        self.assertEqual(code, 1)
+        self.assertFalse((self.home / "state" / "checked.txt").exists())
+
     def test_latest_symlink_and_files_ignored(self):
         self.make_run("2026-12-03_0100", [("a", "ok", "1m00s", "s")], files={"a/o.md": "x"})
         (self.runs / "latest").symlink_to("2026-12-03_0100")

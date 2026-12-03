@@ -18,6 +18,7 @@ MAX_FILES = 12
 LOG_TAIL = 15
 SUMMARY_LINES = 3
 TIMER_LINES = 3
+UNSAFE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f  ‪-‮⁦-⁩]")
 
 
 def mac_home():
@@ -69,7 +70,7 @@ def do_pull():
     res = subprocess.run(rsync_command(host), capture_output=True, text=True)
     if res.returncode != 0:
         lines = res.stderr.strip().splitlines()
-        return 3, f"rsync failed (exit {res.returncode})" + (f": {lines[-1]}" if lines else "")
+        return 3, f"rsync failed (exit {res.returncode})" + (f": {clean(lines[-1])}" if lines else "")
     save_timer(host)
     return 0, ""
 
@@ -123,7 +124,19 @@ def read_summary(folder):
     return " / ".join([ln.strip() for ln in lines if ln.strip()][:SUMMARY_LINES])
 
 
+def clean(text):
+    return UNSAFE.sub("?", text)
+
+
+def job_folder(run_folder, name):
+    if name in ("", ".", "..") or any(c in name for c in ("/", "\\", "\0")):
+        return None
+    return run_folder / name
+
+
 def run_files(folder):
+    if folder is None:
+        return []
     d = Path(folder)
     if not d.is_dir():
         return []
@@ -170,6 +183,8 @@ def job_flags(job, files):
 
 
 def tail_lines(folder):
+    if folder is None:
+        return ["(no log.txt)"]
     try:
         lines = (Path(folder) / "log.txt").read_text(errors="replace").splitlines()
     except OSError:
@@ -222,7 +237,7 @@ def render_run(name):
     if notes:
         out.append("notes: " + "; ".join(notes))
     for job in jobs:
-        out += render_job(job, folder / job["name"])
+        out += render_job(job, job_folder(folder, job["name"]))
     return out
 
 
@@ -261,7 +276,7 @@ def do_check(now=None):
         out.append("NO_RUN_LAST_NIGHT")
     out += timer_lines()
     out.append("UNCHECKED: " + (" ".join(unchecked) or "none"))
-    print("\n".join(out))
+    print("\n".join(clean(ln) for ln in out))
     return 0
 
 
@@ -272,10 +287,10 @@ def cmd_check(_args, now=None):
 # ---------- mark ----------
 
 def cmd_mark(args):
-    root = runs_dir()
-    unknown = [n for n in args.names if not (root / n).is_dir() or (root / n).is_symlink()]
+    known = set(list_runs()) if runs_dir().is_dir() else set()
+    unknown = [n for n in args.names if n not in known]
     if unknown:
-        print(f"not a run folder: {', '.join(unknown)}")
+        print(clean(f"not a run folder: {', '.join(unknown)}"))
         return 1
     checked = read_checked()
     for name in args.names:

@@ -125,7 +125,7 @@ fit in VRAM.
 
 `LOCAL_AGENT_URL`, `LOCAL_AGENT_MODEL`, and `LOCAL_AGENT_CTX` override the
 defaults for whichever backend is active. The llama backend defaults to
-`http://100.68.16.117:8080`, model `qwen3.6-coder`, ctx `65536`. The ollama
+`http://100.68.16.117:8080`, model `qwen3.6-coder`, ctx `131072`. The ollama
 backend keeps its original defaults: `http://100.68.16.117:11434`, model
 `gpt-oss-cc:20b`, ctx `98304`.
 

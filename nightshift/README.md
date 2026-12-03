@@ -47,3 +47,18 @@ Exit 0 means success. Only the summary lines are ever sent in a notification.
 `~/nightshift/runs/<date>_<time>/report.md`, with each job's folder and `log.txt`
 beside it and the runner's own `runner.log`. `~/nightshift/runs/latest` points at
 the newest run. Set `NTFY_TOPIC` in the config to get a short summary on your phone.
+
+## Morning check on the Mac
+
+The Mac is off at night, so `nightshift/mac/morning.py` pulls the results and lists them.
+
+    python3 nightshift/mac/morning.py          # pull, then check
+    python3 nightshift/mac/morning.py pull     # copy runs from the Pi into ~/nightshift/runs/
+    python3 nightshift/mac/morning.py check    # list runs not marked yet, no network
+    python3 nightshift/mac/morning.py mark NAME...   # mark runs as read
+
+It tries the Pi hosts in `NS_PI_HOSTS` (comma-separated `user@host`) in order. `NS_MAC_HOME`
+moves the mirror and the notes about what you have read (default `~/nightshift`).
+`check` flags jobs that failed, have no summary or output, or ran in under 5 seconds, and
+prints `NO_RUN_LAST_NIGHT` when the newest run is over 26 hours old. The last line is always
+`UNCHECKED: ...`. Exit codes for `pull`: 2 Pi unreachable, 3 rsync failed.

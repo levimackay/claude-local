@@ -2,7 +2,8 @@
 """One-time task queue: runs each task folder in NS_HOME/queue once, writes the
 answers to NS_OUT, and moves the finished task to NS_HOME/queue-done.
 
-Environment (set by the runner): NS_LLM_BASE, NS_MODEL, NS_CTX, NS_OUT, NS_HOME, NS_JOB_DIR.
+Environment (set by the runner): NS_LLM_BASE, NS_MODEL, NS_CTX, NS_OUT, NS_HOME, NS_JOB_DIR,
+and NS_STOP_AT (epoch seconds) when the run has to be out of the way by a set time.
 """
 import json
 import os
@@ -21,6 +22,11 @@ DEFAULT_MAX_TOKENS = 4096
 MAX_TOKENS_CAP = 16384
 # A task that keeps hitting a dead server would block every task behind it, so it is failed after this many runs.
 MAX_UNREACHABLE = 3
+# One call may be slow on purpose: these are long jobs nobody is waiting for.
+CHAT_TIMEOUT = 1200
+HEALTH_TIMEOUT = 10
+# The runner kills the job at NS_STOP_AT, so nothing new starts this close to it.
+STOP_RESERVE = 10 * 60
 RESERVE_TOKENS = 2000
 CHARS_PER_TOKEN = 3
 SUMMARY_TITLES = 3
@@ -111,11 +117,35 @@ def too_large(message, limit):
     return f"input too large: {len(message)} chars, limit {limit}. Split it or use each mode."
 
 
+def server_healthy():
+    try:
+        base = os.environ["NS_LLM_BASE"].rstrip("/")
+        reply = nslib.http_json(base + "/health", timeout=HEALTH_TIMEOUT, retries=0)
+    except Exception:
+        return False
+    return isinstance(reply, dict) and reply.get("status") == "ok"
+
+
+def job_deadline():
+    deadline = nslib.soft_deadline(os.environ["NS_JOB_DIR"])
+    try:
+        stop_at = float(os.environ.get("NS_STOP_AT") or 0)
+    except ValueError:
+        stop_at = 0
+    if stop_at > 0:
+        deadline = min(deadline, time.monotonic() + stop_at - time.time() - STOP_RESERVE)
+    return deadline
+
+
 def ask(message, max_tokens):
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": message}]
     try:
-        reply = nslib.chat(messages, max_tokens=max_tokens)
+        reply = nslib.chat(messages, max_tokens=max_tokens, timeout=CHAT_TIMEOUT)
     except RuntimeError as e:
+        # With the server still up, this call was the problem (too slow, or refused),
+        # so only this task fails. A dead server stops the job and keeps the queue.
+        if server_healthy():
+            raise ValueError(f"the model call failed with the server up: {e}")
         raise Unreachable(str(e))
     if not reply or not reply.strip():
         raise ValueError("empty reply")
@@ -261,7 +291,7 @@ def main():
         nslib.write_summary(out_root, ["nothing to do"])
         return 0
     ctx = get_ctx()
-    deadline = nslib.soft_deadline(os.environ["NS_JOB_DIR"])
+    deadline = job_deadline()
     handled, halted = [], False
     tried = set()
     while True:

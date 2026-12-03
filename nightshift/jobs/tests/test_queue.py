@@ -11,6 +11,7 @@ import support
 from support import nslib
 
 q = support.load_job("queue", "queue_run")
+real_server_healthy = q.server_healthy
 
 JOB_DIR = os.path.join(support.JOBS, "queue")
 
@@ -27,11 +28,13 @@ class Base(unittest.TestCase):
         self.replies = []
         self.hook = None
         self.far = 10 ** 12
+        self.healthy = False
         patches = [
             mock.patch.dict(os.environ, {"NS_HOME": str(self.home), "NS_OUT": str(self.out),
                                          "NS_JOB_DIR": JOB_DIR, "NS_CTX": "131072"}),
             mock.patch.object(nslib, "chat", self.chat),
             mock.patch.object(nslib, "soft_deadline", lambda d: self.far),
+            mock.patch.object(q, "server_healthy", lambda: self.healthy),
         ]
         for p in patches:
             p.start()
@@ -105,7 +108,7 @@ class Single(Base):
         messages, kw = self.calls[0]
         self.assertEqual(messages[0], {"role": "system", "content": q.SYSTEM})
         self.assertEqual(messages[1], {"role": "user", "content": "Say hi"})
-        self.assertEqual(kw, {"max_tokens": 100})
+        self.assertEqual(kw, {"max_tokens": 100, "timeout": q.CHAT_TIMEOUT})
         self.assertEqual((self.out / "t1" / "result.md").read_text(), "hello\n")
         st = self.status("t1")
         self.assertEqual((st["id"], st["title"], st["status"]), ("t1", "Title t1", "done"))
@@ -122,7 +125,7 @@ class Single(Base):
     def test_default_max_tokens(self):
         self.add("t1", max_tokens=None)
         self.run_job()
-        self.assertEqual(self.calls[0][1], {"max_tokens": 4096})
+        self.assertEqual(self.calls[0][1], {"max_tokens": 4096, "timeout": q.CHAT_TIMEOUT})
 
     def test_two_files_message_layout(self):
         self.add("t1", prompt="Compare", files={"b.txt": "second\n", "a.txt": "first"})
@@ -356,11 +359,99 @@ class Growing(Base):
         self.assertEqual(len(self.calls), 1)
 
 
+class ServerUp(Base):
+    def test_failed_call_with_server_up_fails_only_that_task(self):
+        self.add("t1")
+        self.add("t2")
+        self.healthy = True
+        self.replies = [RuntimeError("timed out"), "fine"]
+        self.assertEqual(self.run_job(), 1)
+        self.assertEqual(self.queued(), [])
+        st = self.status("t1")
+        self.assertEqual(st["status"], "failed")
+        self.assertIn("with the server up: timed out", st["errors"][0])
+        self.assertFalse((self.done_dir() / "t1" / "unreachable").exists())
+        self.assertEqual(self.status("t2")["status"], "done")
+        self.assertEqual(self.summary()[0], "1 done, 0 partial, 1 failed, 0 still queued")
+
+    def test_each_mode_carries_on_after_a_failed_call(self):
+        self.add("t1", each=True, files={"a.txt": "A", "b.txt": "B"})
+        self.healthy = True
+        self.replies = [RuntimeError("timed out"), "fine"]
+        self.assertEqual(self.run_job(), 1)
+        st = self.status("t1")
+        self.assertEqual((st["status"], st["outputs"]), ("partial", ["out/b.txt.md"]))
+        self.assertIn("a.txt: the model call failed with the server up", st["errors"][0])
+
+
+class Health(unittest.TestCase):
+    def check(self, reply):
+        def fake(url, **kw):
+            self.seen = (url, kw)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        with mock.patch.dict(os.environ, {"NS_LLM_BASE": "http://127.0.0.1:18080/"}), \
+                mock.patch.object(nslib, "http_json", fake):
+            return real_server_healthy()
+
+    def test_ok(self):
+        self.assertTrue(self.check({"status": "ok"}))
+        self.assertEqual(self.seen, ("http://127.0.0.1:18080/health",
+                                     {"timeout": q.HEALTH_TIMEOUT, "retries": 0}))
+
+    def test_not_ok(self):
+        for reply in ({"status": "loading model"}, ["ok"], RuntimeError("down"), OSError("refused")):
+            self.assertFalse(self.check(reply), reply)
+
+    def test_no_server_address(self):
+        with mock.patch.dict(os.environ, clear=True):
+            self.assertFalse(real_server_healthy())
+
+
+class StopTime(Base):
+    def stop_in(self, seconds):
+        p = mock.patch.dict(os.environ, {"NS_STOP_AT": str(seconds)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_too_close_to_the_stop_time_starts_nothing(self):
+        import time
+        self.add("t1")
+        self.stop_in(int(time.time()) + q.STOP_RESERVE - 60)
+        self.assertEqual(self.run_job(), 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.queued(), ["t1"])
+        self.assertEqual(self.summary(), ["0 done, 0 partial, 0 failed, 1 still queued"])
+
+    def test_far_stop_time_runs_the_task(self):
+        import time
+        self.add("t1")
+        self.stop_in(int(time.time()) + q.STOP_RESERVE + 3600)
+        self.assertEqual(self.run_job(), 0)
+        self.assertEqual(self.queued(), [])
+
+    def test_bad_stop_time_is_ignored(self):
+        self.add("t1")
+        self.stop_in("soon")
+        self.assertEqual(self.run_job(), 0)
+        self.assertEqual(self.queued(), [])
+
+    def test_job_timeout_still_wins_when_sooner(self):
+        import time
+        self.add("t1")
+        self.far = -1
+        self.stop_in(int(time.time()) + q.STOP_RESERVE + 3600)
+        self.assertEqual(self.run_job(), 0)
+        self.assertEqual(self.queued(), ["t1"])
+
+
 class Caps(Base):
     def test_max_tokens_capped(self):
         self.add("t1", max_tokens=50000)
         self.run_job()
-        self.assertEqual(self.calls[0][1], {"max_tokens": 16384})
+        self.assertEqual(self.calls[0][1], {"max_tokens": 16384, "timeout": q.CHAT_TIMEOUT})
 
 
 class GiveUp(Base):

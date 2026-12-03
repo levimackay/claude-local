@@ -113,8 +113,12 @@ class TestBudget(unittest.TestCase):
         self.assertEqual(self.budget("00:30"), 900.0)
         self.assertEqual(self.budget("00:50"), -300.0)
 
-    def test_exactly_at_nightly_time_means_next_day(self):
-        self.assertEqual(self.budget("01:00"), 24 * 3600 - 15 * 60)
+    def test_no_budget_right_after_the_nightly_start(self):
+        self.assertEqual(self.budget("01:00"), 0.0)
+        self.assertEqual(self.budget("01:04"), 0.0)
+
+    def test_budget_returns_once_the_nightly_run_has_had_time_to_start(self):
+        self.assertEqual(self.budget("01:05"), 24 * 3600 - 5 * 60 - 15 * 60)
 
     def test_afternoon(self):
         self.assertEqual(self.budget("13:00"), 12 * 3600 - 15 * 60)
@@ -128,6 +132,21 @@ class TestBudget(unittest.TestCase):
 
 
 class TestStopAt(unittest.TestCase):
+    def stop_seen_by_job(self, stop_at):
+        with tempfile.TemporaryDirectory() as t:
+            make_job(Path(t) / "jobs", "a", "#!/bin/sh\nprintf '%s' \"$NS_STOP_AT\" > \"$NS_OUT/stop\"\n")
+            job = ns.discover_jobs(Path(t) / "jobs")[0]
+            with mock.patch.dict(os.environ, {"NS_STOP_AT": "123"}):
+                ns.run_job(job, Path(t) / "runs", {}, threading.Event(), stop_at=stop_at)
+            return (Path(t) / "runs" / "a" / "stop").read_text()
+
+    def test_job_is_told_the_stop_time(self):
+        stop_at = time.time() + 600
+        self.assertEqual(self.stop_seen_by_job(stop_at), str(int(stop_at)))
+
+    def test_nightly_job_gets_no_stop_time(self):
+        self.assertEqual(self.stop_seen_by_job(None), "")
+
     def test_running_job_is_stopped(self):
         with tempfile.TemporaryDirectory() as t:
             make_job(Path(t) / "jobs", "slow", "#!/bin/sh\necho $$ > \"$NS_OUT/pid\"\nsleep 30\n")
@@ -203,7 +222,7 @@ class TestFlow(unittest.TestCase):
     def test_if_awake_runs_when_pc_awake(self):
         make_job(self.home / "jobs", "a")
         self.assertEqual(self.run_it(if_awake=True), 0)
-        self.assertEqual(self.calls, ["status", "on", "off", "sleep"])
+        self.assertEqual(self.calls, ["status", "on", "off"])
 
     def test_without_if_awake_pc_is_woken(self):
         make_job(self.home / "jobs", "a")

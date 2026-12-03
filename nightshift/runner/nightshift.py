@@ -32,7 +32,8 @@ DEFAULT_TIMEOUT_MIN = 90
 NTFY_CAP = 1000
 NIGHTLY_AT = "01:00"
 CLEAR_BEFORE = 15 * 60
-MIN_ONE_OFF = 5 * 60
+CLEAR_AFTER = 5 * 60
+MIN_ONE_OFF = 15 * 60
 
 _run_log = None
 
@@ -109,12 +110,18 @@ def nightly_time(cfg):
 
 
 def one_off_budget(cfg, now=None):
-    """Seconds a one-off run may use before it has to clear out of the nightly run's way."""
+    """Seconds a one-off run may use before it has to clear out of the nightly run's way.
+
+    Zero just after the nightly start time: the timer can fire a little late, and a
+    one-off run that took the lock first would make the nightly run exit.
+    """
     now = now or datetime.now()
     hour, minute = nightly_time(cfg)
     nxt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     if nxt <= now:
         nxt += timedelta(days=1)
+    if (now - (nxt - timedelta(days=1))).total_seconds() < CLEAR_AFTER:
+        return 0.0
     return (nxt - now).total_seconds() - CLEAR_BEFORE
 
 
@@ -245,6 +252,9 @@ def run_job(job, run_dir, cfg, game_event, stop_at=None):
     env = dict(os.environ, NS_LLM_BASE=LLM_BASE, NS_MODEL=cfg.get("MODEL", "qwen3.6-coder"),
                NS_CTX=cfg.get("CTX", "131072"), NS_OUT=str(out), NS_HOME=str(ns_home()),
                NS_JOB_DIR=str(job.path))
+    env.pop("NS_STOP_AT", None)
+    if stop_at:
+        env["NS_STOP_AT"] = str(int(stop_at))
     start = time.time()
     status = None
     with open(out / "log.txt", "wb") as logf:
@@ -407,9 +417,11 @@ def _run_flow(jobs, run_dir, started, cfg, notes, results, stop_at=None):
         stop_tunnel(tunnel)
         if server_was_on is False:
             log(f"server off: {gate('off')}")
-        # The PC decides: it only sleeps if the night shift timer or a wake
+        # A one-off run found the PC awake and leaves it that way. After the nightly
+        # run the PC decides: it only sleeps if the night shift timer or a wake
         # packet woke it, and nobody is using it.
-        log(f"sleep: {gate('sleep')}")
+        if stop_at is None:
+            log(f"sleep: {gate('sleep')}")
         finish(run_dir, started, cfg, notes, results)
 
 

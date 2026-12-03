@@ -83,8 +83,13 @@ file per input, plus `status.json`) and `tasks.md` lists them; `morning.py pull`
 A finished task, even a failed one, moves to `~/nightshift/queue-done/` and never runs again. If the
 model server is unreachable the task stays in the queue.
 
-Max tokens per task is capped at 16384. If the model call for one task fails on three separate runs,
-the task is marked failed and moved out, so it cannot block the queue. A run started by `add` never
-overlaps the 1 AM run: it is not started within 20 minutes of it and is stopped 15 minutes before it,
-and unfinished tasks stay in the queue for 1 AM. If the timer is not at 1 AM, set `NIGHTLY_AT=HH:MM`
-in `~/nightshift/config`.
+Max tokens per task is capped at 16384, and one model call may take up to 20 minutes. If a call fails
+while the server is still up, only that task fails. If the server is down, the job stops and the tasks
+stay queued; a task that hits a dead server on three separate runs is marked failed and moved out, so
+it cannot block the queue.
+
+A run started by `add` keeps clear of the 1 AM run, because the 1 AM run exits when another run holds
+the lock. It is not started from 30 minutes before 1 AM until 5 minutes after, starts no new task in
+its last 10 minutes, and is stopped 15 minutes before 1 AM; unfinished tasks stay queued for 1 AM. It
+also never asks the PC to sleep. If the timer is not at 1 AM, set `NIGHTLY_AT=HH:MM` in
+`~/nightshift/config`.

@@ -125,6 +125,12 @@ locally on the PC (not run over SSH):
 - `llama-status.cmd` -- a double-click wrapper around `status.ps1` for
   checking GPU memory and server health without opening a terminal.
 
+From the Mac, the menu bar switch in `mac/ServerToggle` does the same over
+SSH through `server-ctl.ps1` (copy it to `C:\llama\`). It prints one line
+of JSON for `status`, `on` and `off`, and `on` refuses while Valorant,
+Siege or anything under a Steam, Epic, Xbox, Ubisoft, EA or
+GOG games folder is running.
+
 While paused, the Mac-side `claude-local` fails cleanly: `bin/claude-local`
 checks `/health` before doing anything else and exits with a clear message
 ("cannot reach llama-server", "switch backends: LOCAL_AGENT_BACKEND=ollama

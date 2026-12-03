@@ -1,0 +1,6 @@
+# Model alias the jobs ask the server for (passed to jobs as NS_MODEL).
+MODEL=qwen3.6-coder
+# Context size in tokens (passed to jobs as NS_CTX).
+CTX=131072
+# ntfy.sh topic for the morning summary. Leave commented out for no notification.
+#NTFY_TOPIC=pick-a-long-random-topic-name

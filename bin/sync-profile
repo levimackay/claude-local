@@ -141,6 +141,15 @@ perms["allow"] = merged_allow
 perms["defaultMode"] = "acceptEdits"
 out["permissions"] = perms
 
+# Auto mode needs a Claude model to review each action, so with a local
+# model it turns itself off and every command prompts. The sandbox with
+# auto-allow stands in for it: Bash runs without a prompt inside the macOS
+# sandbox, and anything that has to leave the sandbox still asks.
+sandbox = dict(out.get("sandbox", {}))
+sandbox["enabled"] = True
+sandbox["autoAllowBashIfSandboxed"] = True
+out["sandbox"] = sandbox
+
 out["theme"] = src.get("theme", dst.get("theme", "dark-daltonized"))
 out["effortLevel"] = "low"
 

@@ -5,6 +5,7 @@ import argparse
 import fcntl
 import json
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -13,7 +14,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 PC_HOST = "100.68.16.117"  # the PC's Tailscale address; it is not on the Pi's LAN
@@ -29,6 +30,10 @@ GAME_POLL = 60
 KILL_GRACE = 10
 DEFAULT_TIMEOUT_MIN = 90
 NTFY_CAP = 1000
+NIGHTLY_AT = "01:00"
+CLEAR_BEFORE = 15 * 60
+CLEAR_AFTER = 5 * 60
+MIN_ONE_OFF = 15 * 60
 
 _run_log = None
 
@@ -94,6 +99,30 @@ def discover_jobs(jobs_dir, only=None):
             pass
         jobs.append(Job(d.name, d, minutes * 60))
     return jobs
+
+
+def nightly_time(cfg):
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", cfg.get("NIGHTLY_AT", "").strip())
+    if m and int(m.group(1)) < 24 and int(m.group(2)) < 60:
+        return int(m.group(1)), int(m.group(2))
+    hour, minute = NIGHTLY_AT.split(":")
+    return int(hour), int(minute)
+
+
+def one_off_budget(cfg, now=None):
+    """Seconds a one-off run may use before it has to clear out of the nightly run's way.
+
+    Zero just after the nightly start time: the timer can fire a little late, and a
+    one-off run that took the lock first would make the nightly run exit.
+    """
+    now = now or datetime.now()
+    hour, minute = nightly_time(cfg)
+    nxt = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if nxt <= now:
+        nxt += timedelta(days=1)
+    if (now - (nxt - timedelta(days=1))).total_seconds() < CLEAR_AFTER:
+        return 0.0
+    return (nxt - now).total_seconds() - CLEAR_BEFORE
 
 
 def fmt_duration(sec):
@@ -217,12 +246,15 @@ def read_summary(out_dir):
     return [l for l in lines if l.strip()][:3]
 
 
-def run_job(job, run_dir, cfg, game_event):
+def run_job(job, run_dir, cfg, game_event, stop_at=None):
     out = Path(run_dir) / job.name
     out.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, NS_LLM_BASE=LLM_BASE, NS_MODEL=cfg.get("MODEL", "qwen3.6-coder"),
                NS_CTX=cfg.get("CTX", "131072"), NS_OUT=str(out), NS_HOME=str(ns_home()),
                NS_JOB_DIR=str(job.path))
+    env.pop("NS_STOP_AT", None)
+    if stop_at:
+        env["NS_STOP_AT"] = str(int(stop_at))
     start = time.time()
     status = None
     with open(out / "log.txt", "wb") as logf:
@@ -237,6 +269,8 @@ def run_job(job, run_dir, cfg, game_event):
                     status = "stopped: game started"
                 elif time.time() - start > job.timeout_s:
                     status = "timeout"
+                elif stop_at and time.time() >= stop_at:
+                    status = "stopped: nightly run is next"
                 if status:
                     kill_group(proc)
     return Result(job.name, status, time.time() - start, read_summary(out))
@@ -307,6 +341,16 @@ def cmd_run(args):
         for j in jobs:
             print(f"  {j.name} (timeout {j.timeout_s // 60} min)")
         return 0
+    if args.if_awake and not pc_awake():
+        log("PC asleep, leaving the jobs for the next run")
+        return 0
+    stop_at = None
+    if args.if_awake:
+        budget = one_off_budget(cfg)
+        if budget < MIN_ONE_OFF:
+            log("too close to the nightly run, leaving the jobs for it")
+            return 0
+        stop_at = time.time() + budget
     home.mkdir(parents=True, exist_ok=True)
     lock = open(home / ".lock", "w")
     try:
@@ -316,18 +360,19 @@ def cmd_run(args):
         log("another run holds the lock, exiting")
         return 0
     started = datetime.now()
-    run_dir = home / "runs" / f"{started:%Y-%m-%d_%H%M}"
+    suffix = f"-{args.only}" if args.only else ""
+    run_dir = home / "runs" / f"{started:%Y-%m-%d_%H%M}{suffix}"
     run_dir.mkdir(parents=True, exist_ok=True)
     _run_log = run_dir / "runner.log"
     notes, results = [], []
     try:
-        return _run_flow(jobs, run_dir, started, cfg, notes, results)
+        return _run_flow(jobs, run_dir, started, cfg, notes, results, stop_at=stop_at)
     finally:
         _run_log = None
         lock.close()
 
 
-def _run_flow(jobs, run_dir, started, cfg, notes, results):
+def _run_flow(jobs, run_dir, started, cfg, notes, results, stop_at=None):
     def abort(note, code):
         log(note)
         notes.append(note)
@@ -359,8 +404,11 @@ def _run_flow(jobs, run_dir, started, cfg, notes, results):
             if game_event.is_set():
                 results.append(Result(job.name, "skipped: game started"))
                 continue
+            if stop_at and time.time() >= stop_at:
+                results.append(Result(job.name, "skipped: nightly run is next"))
+                continue
             log(f"job {job.name}: start")
-            res = run_job(job, run_dir, cfg, game_event)
+            res = run_job(job, run_dir, cfg, game_event, stop_at=stop_at)
             log(f"job {job.name}: {res.status} in {fmt_duration(res.duration)}")
             results.append(res)
         return 0
@@ -369,9 +417,11 @@ def _run_flow(jobs, run_dir, started, cfg, notes, results):
         stop_tunnel(tunnel)
         if server_was_on is False:
             log(f"server off: {gate('off')}")
-        # The PC decides: it only sleeps if the night shift timer or a wake
+        # A one-off run found the PC awake and leaves it that way. After the nightly
+        # run the PC decides: it only sleeps if the night shift timer or a wake
         # packet woke it, and nobody is using it.
-        log(f"sleep: {gate('sleep')}")
+        if stop_at is None:
+            log(f"sleep: {gate('sleep')}")
         finish(run_dir, started, cfg, notes, results)
 
 
@@ -398,6 +448,7 @@ def main(argv=None):
     r = sub.add_parser("run")
     r.add_argument("--dry-run", action="store_true")
     r.add_argument("--only", metavar="NAME")
+    r.add_argument("--if-awake", action="store_true")
     r.set_defaults(fn=cmd_run)
     sub.add_parser("wake").set_defaults(fn=cmd_wake)
     sub.add_parser("status").set_defaults(fn=cmd_status)

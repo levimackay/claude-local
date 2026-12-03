@@ -197,6 +197,30 @@ class TestCheck(Base):
         self.assertLess(out.index("2026-12-02_0100"), out.index("2026-12-03_0100"))
         self.assertTrue(out.endswith("UNCHECKED: 2026-12-02_0100 2026-12-03_0100\n"))
 
+    def test_suffixed_run_is_a_runner_run(self):
+        self.make_run("2026-12-03_0300-queue", [("queue", "ok", "1m00s", "1 done")],
+                      files={"queue/tasks.md": "x"})
+        _, out = self.out(["check"])
+        self.assertIn("== RUN 2026-12-03_0300-queue (runner) ==", out)
+        self.assertIn("job queue: ok in 1m00s | 1 done", out)
+        self.assertEqual(mo.run_start("2026-12-03_0300-queue"), datetime(2026, 12, 3, 3, 0))
+
+    def test_suffixed_run_does_not_count_as_last_night(self):
+        self.make_run("2026-12-03_0300-queue", [("queue", "ok", "1m00s", "s")])
+        self.assertIn("NO_RUN_LAST_NIGHT", self.out(["check"])[1])
+        self.make_run("2026-12-03_0100", [("a", "ok", "1m00s", "s")])
+        self.assertNotIn("NO_RUN_LAST_NIGHT", self.out(["check"])[1])
+
+    def test_nothing_to_do_gets_no_flags(self):
+        self.make_run("2026-12-03_0100", [("queue", "ok", "0m01s", "Nothing to do")])
+        _, out = self.out(["check"])
+        self.assertIn("job queue: ok in 0m01s | Nothing to do", out)
+        self.assertNotIn("flags:", out)
+
+    def test_nothing_to_do_does_not_hide_failures(self):
+        self.make_run("2026-12-03_0100", [("queue", "failed (exit 1)", "0m01s", "nothing to do")])
+        self.assertIn("flags: NOT_OK", self.out(["check"])[1])
+
     def test_pi_timer_lines(self):
         self.make_run("2026-12-03_0100", [])
         write(self.home / "state" / "pi-timer.txt", "l1\nl2\nl3\nl4\n")

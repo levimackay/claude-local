@@ -4,3 +4,4 @@ MODEL=qwen3.6-coder
 CTX=131072
 # ntfy.sh topic for the morning summary. Leave commented out for no notification.
 #NTFY_TOPIC=pick-a-long-random-topic-name
+# NIGHTLY_AT=01:00   # when nightshift.timer fires; one-off runs keep clear of it

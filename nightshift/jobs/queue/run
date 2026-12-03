@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""One-time task queue: runs each task folder in NS_HOME/queue once, writes the
+answers to NS_OUT, and moves the finished task to NS_HOME/queue-done.
+
+Environment (set by the runner): NS_LLM_BASE, NS_MODEL, NS_CTX, NS_OUT, NS_HOME, NS_JOB_DIR,
+and NS_STOP_AT (epoch seconds) when the run has to be out of the way by a set time.
+"""
+import json
+import os
+import shutil
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "_lib"))
+import nslib  # noqa: E402
+
+DEFAULT_CTX = 131072
+DEFAULT_MAX_TOKENS = 4096
+MAX_TOKENS_CAP = 16384
+# A task that keeps hitting a dead server would block every task behind it, so it is failed after this many runs.
+MAX_UNREACHABLE = 3
+# One call may be slow on purpose: these are long jobs nobody is waiting for.
+CHAT_TIMEOUT = 1200
+HEALTH_TIMEOUT = 10
+# The runner kills the job at NS_STOP_AT, so nothing new starts this close to it.
+STOP_RESERVE = 10 * 60
+RESERVE_TOKENS = 2000
+CHARS_PER_TOKEN = 3
+SUMMARY_TITLES = 3
+SUMMARY_CHARS = 120
+SYSTEM = ("You are working through a queue of tasks while nobody is watching. "
+          "Do exactly what the task asks and nothing else. If the task cannot be done with "
+          "what you were given, say what is missing in one short paragraph. "
+          "Answer in plain text or Markdown.")
+
+
+class Unreachable(Exception):
+    pass
+
+
+def stamp():
+    return f"{datetime.now():%Y-%m-%d %H:%M:%S}"
+
+
+def get_ctx():
+    try:
+        return int(os.environ.get("NS_CTX") or DEFAULT_CTX)
+    except ValueError:
+        return DEFAULT_CTX
+
+
+def list_tasks(home):
+    root = Path(home) / "queue"
+    if not root.is_dir():
+        return []
+    return sorted((p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")),
+                  key=lambda p: p.name)
+
+
+def read_task(path):
+    try:
+        task = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(task, dict):
+        return None
+    prompt = task.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return None
+    return task
+
+
+def task_max_tokens(task):
+    value = task.get("max_tokens", DEFAULT_MAX_TOKENS)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return DEFAULT_MAX_TOKENS
+    return min(value, MAX_TOKENS_CAP)
+
+
+def task_title(task, fallback):
+    title = task.get("title")
+    return title if isinstance(title, str) and title.strip() else fallback
+
+
+def list_files(folder):
+    root = Path(folder) / "files"
+    if not root.is_dir():
+        return []
+    return sorted((p for p in root.iterdir() if p.is_file() and not p.is_symlink()),
+                  key=lambda p: p.name)
+
+
+def read_text(path):
+    return path.read_bytes().decode("utf-8")
+
+
+def file_block(name, text):
+    return f"===== FILE: {name} =====\n{text}"
+
+
+def user_message(prompt, files):
+    if not files:
+        return prompt
+    return "\n".join([prompt, ""] + [file_block(n, t) for n, t in files])
+
+
+def limit_chars(ctx, max_tokens):
+    return (ctx - max_tokens - RESERVE_TOKENS) * CHARS_PER_TOKEN
+
+
+def too_large(message, limit):
+    if len(message) <= limit:
+        return None
+    return f"input too large: {len(message)} chars, limit {limit}. Split it or use each mode."
+
+
+def server_healthy():
+    try:
+        base = os.environ["NS_LLM_BASE"].rstrip("/")
+        reply = nslib.http_json(base + "/health", timeout=HEALTH_TIMEOUT, retries=0)
+    except Exception:
+        return False
+    return isinstance(reply, dict) and reply.get("status") == "ok"
+
+
+def job_deadline():
+    deadline = nslib.soft_deadline(os.environ["NS_JOB_DIR"])
+    try:
+        stop_at = float(os.environ.get("NS_STOP_AT") or 0)
+    except ValueError:
+        stop_at = 0
+    if stop_at > 0:
+        deadline = min(deadline, time.monotonic() + stop_at - time.time() - STOP_RESERVE)
+    return deadline
+
+
+def ask(message, max_tokens):
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": message}]
+    try:
+        reply = nslib.chat(messages, max_tokens=max_tokens, timeout=CHAT_TIMEOUT)
+    except RuntimeError as e:
+        # With the server still up, this call was the problem (too slow, or refused),
+        # so only this task fails. A dead server stops the job and keeps the queue.
+        if server_healthy():
+            raise ValueError(f"the model call failed with the server up: {e}")
+        raise Unreachable(str(e))
+    if not reply or not reply.strip():
+        raise ValueError("empty reply")
+    return reply
+
+
+def save(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text.rstrip("\n") + "\n", encoding="utf-8")
+
+
+def read_failures(folder):
+    try:
+        return max(0, int((Path(folder) / "unreachable").read_text().strip()))
+    except (OSError, ValueError):
+        return 0
+
+
+def bump_failures(folder):
+    count = read_failures(folder) + 1
+    try:
+        (Path(folder) / "unreachable").write_text(f"{count}\n")
+    except OSError:
+        pass
+    return count
+
+
+def run_single(task, folder, out, rec, limit):
+    texts = []
+    for p in list_files(folder):
+        try:
+            texts.append((p.name, read_text(p)))
+        except UnicodeDecodeError:
+            rec["errors"].append(f"{p.name}: not text")
+    message = user_message(task["prompt"], texts)
+    reason = too_large(message, limit)
+    if reason:
+        rec["errors"].append(f"task: {reason}")
+        return
+    save(out / "result.md", ask(message, task_max_tokens(task)))
+    rec["outputs"].append("result.md")
+
+
+def run_each(task, folder, out, rec, limit, deadline):
+    paths = list_files(folder)
+    if not paths:
+        rec["errors"].append("task: no files to process")
+    for i, p in enumerate(paths):
+        if time.monotonic() > deadline:
+            rec["not_done"] = [q.name for q in paths[i:]]
+            return
+        try:
+            message = user_message(task["prompt"], [(p.name, read_text(p))])
+            reason = too_large(message, limit)
+            if reason:
+                rec["errors"].append(f"{p.name}: {reason}")
+                continue
+            save(out / "out" / f"{p.name}.md", ask(message, task_max_tokens(task)))
+            rec["outputs"].append(f"out/{p.name}.md")
+        except UnicodeDecodeError:
+            rec["errors"].append(f"{p.name}: not text")
+        except Unreachable:
+            rec["not_done"] = [q.name for q in paths[i:]]
+            raise
+        except Exception as e:
+            rec["errors"].append(f"{p.name}: {e}")
+
+
+def status_of(rec):
+    if not rec["outputs"]:
+        return "failed"
+    return "partial" if rec["errors"] or rec["not_done"] else "done"
+
+
+def process(folder, out_root, ctx, deadline):
+    out = Path(out_root) / folder.name
+    out.mkdir(parents=True, exist_ok=True)
+    rec = {"id": folder.name, "title": folder.name, "status": "", "started": stamp(),
+           "finished": "", "outputs": [], "errors": [], "not_done": []}
+    if (folder / "task.json").is_file():
+        shutil.copyfile(folder / "task.json", out / "task.json")
+    task = read_task(folder / "task.json")
+    if task is None:
+        nslib.log(f"task {folder.name}: bad task.json")
+        rec["errors"].append("task: bad task.json")
+    else:
+        rec["title"] = task_title(task, folder.name)
+        nslib.log(f"task {folder.name}: {rec['title']}")
+        limit = limit_chars(ctx, task_max_tokens(task))
+        try:
+            if task.get("each") is True:
+                run_each(task, folder, out, rec, limit, deadline)
+            else:
+                run_single(task, folder, out, rec, limit)
+        except Unreachable as e:
+            count = bump_failures(folder)
+            if count < MAX_UNREACHABLE:
+                raise
+            nslib.log(f"task {folder.name}: giving up, the model server failed on {count} runs")
+            rec["errors"].append(f"task: gave up, the model server failed on {count} runs: {e}")
+        except Exception as e:
+            rec["errors"].append(f"task: {e}")
+    rec["status"] = status_of(rec)
+    rec["finished"] = stamp()
+    (out / "status.json").write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+    nslib.log(f"task {folder.name}: {rec['status']}")
+    return rec
+
+
+def archive(folder, home):
+    done = Path(home) / "queue-done"
+    done.mkdir(parents=True, exist_ok=True)
+    target, n = done / folder.name, 1
+    while target.exists():
+        n += 1
+        target = done / f"{folder.name}-{n}"
+    shutil.move(str(folder), str(target))
+
+
+def one_line(text):
+    return " ".join(str(text).split())
+
+
+def write_reports(out_root, home, handled):
+    if handled:
+        lines = [f"- {r['id']} | {r['status']} | {one_line(r['title']).replace('|', '/')} | "
+                 f"{r['id'] + '/' + r['outputs'][0] if r['outputs'] else '-'}" for r in handled]
+        (Path(out_root) / "tasks.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def count(status):
+        return sum(1 for r in handled if r["status"] == status)
+
+    head = (f"{count('done')} done, {count('partial')} partial, {count('failed')} failed, "
+            f"{len(list_tasks(home))} still queued")
+    titles = "; ".join(one_line(r["title"]) for r in handled[:SUMMARY_TITLES])[:SUMMARY_CHARS]
+    nslib.write_summary(out_root, [head] + ([titles] if titles else []))
+
+
+def main():
+    home, out_root = os.environ["NS_HOME"], os.environ["NS_OUT"]
+    tasks = list_tasks(home)
+    if not tasks:
+        nslib.write_summary(out_root, ["nothing to do"])
+        return 0
+    ctx = get_ctx()
+    deadline = job_deadline()
+    handled, halted = [], False
+    tried = set()
+    while True:
+        folder = next((f for f in list_tasks(home) if f.name not in tried), None)
+        if folder is None:
+            break
+        if time.monotonic() > deadline:
+            nslib.log("time is up, leaving the rest in the queue")
+            break
+        tried.add(folder.name)
+        try:
+            rec = process(folder, out_root, ctx, deadline)
+        except Unreachable:
+            nslib.log(f"task {folder.name}: model server unreachable, leaving it and the rest in the queue")
+            shutil.rmtree(Path(out_root) / folder.name, ignore_errors=True)
+            halted = True
+            break
+        handled.append(rec)
+        try:
+            archive(folder, home)
+        except OSError as e:
+            nslib.log(f"task {folder.name}: could not move it out of the queue: {e}")
+            halted = True
+            break
+        write_reports(out_root, home, handled)
+    write_reports(out_root, home, handled)
+    return 1 if halted or any(r["status"] != "done" for r in handled) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

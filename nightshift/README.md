@@ -62,3 +62,34 @@ moves the mirror and the notes about what you have read (default `~/nightshift`)
 `check` flags jobs that failed, have no summary or output, or ran in under 5 seconds, and
 prints `NO_RUN_LAST_NIGHT` when the newest run is over 26 hours old. The last line is always
 `UNCHECKED: ...`. Exit codes for `pull`: 2 Pi unreachable, 3 rsync failed.
+
+## One-time tasks (the queue)
+
+The `queue` job runs tasks you hand it once. Each lives in `~/nightshift/queue/<id>/` as a
+`task.json` (title, prompt, `each`, `max_tokens`) plus an optional `files/` folder. Folders
+starting with a dot are uploads still in progress and are ignored.
+
+    python3 nightshift/mac/nsqueue.py add "Summarise these notes" --file notes.txt
+    python3 nightshift/mac/nsqueue.py add - --each --file a.md --file b.md   # prompt from stdin
+    python3 nightshift/mac/nsqueue.py list
+
+`add` uploads the task and asks the Pi to run it now; use `--no-run` to leave it for 1 AM. It runs
+now only if the PC is awake and not in use (`run --only queue --if-awake`). Files are text, at most
+2 MB each, 50 per task. Without `--each` the prompt and all files go in one call; with `--each` the
+model answers once per file.
+
+Answers land in `~/nightshift/runs/<date>_<time>[-queue]/queue/<id>/` (`result.md`, or `out/` with one
+file per input, plus `status.json`) and `tasks.md` lists them; `morning.py pull` brings them to the Mac.
+A finished task, even a failed one, moves to `~/nightshift/queue-done/` and never runs again. If the
+model server is unreachable the task stays in the queue.
+
+Max tokens per task is capped at 16384, and one model call may take up to 20 minutes. If a call fails
+while the server is still up, only that task fails. If the server is down, the job stops and the tasks
+stay queued; a task that hits a dead server on three separate runs is marked failed and moved out, so
+it cannot block the queue.
+
+A run started by `add` keeps clear of the 1 AM run, because the 1 AM run exits when another run holds
+the lock. It is not started from 30 minutes before 1 AM until 5 minutes after, starts no new task in
+its last 10 minutes, and is stopped 15 minutes before 1 AM; unfinished tasks stay queued for 1 AM. It
+also never asks the PC to sleep. If the timer is not at 1 AM, set `NIGHTLY_AT=HH:MM` in
+`~/nightshift/config`.

@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from argparse import Namespace
 from datetime import datetime
@@ -103,6 +104,62 @@ class TestRunJob(unittest.TestCase):
             self.assertEqual(res.status, "stopped: game started")
 
 
+class TestBudget(unittest.TestCase):
+    def budget(self, hhmm, cfg=None):
+        h, m = map(int, hhmm.split(":"))
+        return ns.one_off_budget(cfg or {}, datetime(2026, 12, 3, h, m))
+
+    def test_before_the_nightly_run(self):
+        self.assertEqual(self.budget("00:30"), 900.0)
+        self.assertEqual(self.budget("00:50"), -300.0)
+
+    def test_no_budget_right_after_the_nightly_start(self):
+        self.assertEqual(self.budget("01:00"), 0.0)
+        self.assertEqual(self.budget("01:04"), 0.0)
+
+    def test_budget_returns_once_the_nightly_run_has_had_time_to_start(self):
+        self.assertEqual(self.budget("01:05"), 24 * 3600 - 5 * 60 - 15 * 60)
+
+    def test_afternoon(self):
+        self.assertEqual(self.budget("13:00"), 12 * 3600 - 15 * 60)
+
+    def test_config_override(self):
+        self.assertEqual(self.budget("00:30", {"NIGHTLY_AT": "02:30"}), 2 * 3600 - 15 * 60)
+
+    def test_malformed_config_falls_back(self):
+        for bad in ("soon", "25:00", "1:75", "", "01:00:00"):
+            self.assertEqual(self.budget("00:30", {"NIGHTLY_AT": bad}), 900.0, bad)
+
+
+class TestStopAt(unittest.TestCase):
+    def stop_seen_by_job(self, stop_at):
+        with tempfile.TemporaryDirectory() as t:
+            make_job(Path(t) / "jobs", "a", "#!/bin/sh\nprintf '%s' \"$NS_STOP_AT\" > \"$NS_OUT/stop\"\n")
+            job = ns.discover_jobs(Path(t) / "jobs")[0]
+            with mock.patch.dict(os.environ, {"NS_STOP_AT": "123"}):
+                ns.run_job(job, Path(t) / "runs", {}, threading.Event(), stop_at=stop_at)
+            return (Path(t) / "runs" / "a" / "stop").read_text()
+
+    def test_job_is_told_the_stop_time(self):
+        stop_at = time.time() + 600
+        self.assertEqual(self.stop_seen_by_job(stop_at), str(int(stop_at)))
+
+    def test_nightly_job_gets_no_stop_time(self):
+        self.assertEqual(self.stop_seen_by_job(None), "")
+
+    def test_running_job_is_stopped(self):
+        with tempfile.TemporaryDirectory() as t:
+            make_job(Path(t) / "jobs", "slow", "#!/bin/sh\necho $$ > \"$NS_OUT/pid\"\nsleep 30\n")
+            job = ns.discover_jobs(Path(t) / "jobs")[0]
+            with mock.patch.object(ns, "KILL_GRACE", 2):
+                res = ns.run_job(job, Path(t) / "runs", {}, threading.Event(), stop_at=time.time() + 1)
+            self.assertEqual(res.status, "stopped: nightly run is next")
+            self.assertLess(res.duration, 10)
+            pid = int((Path(t) / "runs" / "slow" / "pid").read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+
 class TestFlow(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -130,14 +187,15 @@ class TestFlow(unittest.TestCase):
             "health": mock.patch.object(ns, "wait_health", mock.Mock(return_value=True)),
             "watch": mock.patch.object(ns, "game_watcher", mock.Mock()),
             "notify": mock.patch.object(ns, "notify", mock.Mock()),
-            "run_job": mock.patch.object(ns, "run_job", lambda job, d, c, ev: ns.Result(job.name, "ok", 1)),
+            "budget": mock.patch.object(ns, "one_off_budget", mock.Mock(return_value=3600.0)),
+            "run_job": mock.patch.object(ns, "run_job", lambda job, d, c, ev, stop_at=None: ns.Result(job.name, "ok", 1)),
         }
         self.m = {k: p.start() for k, p in patches.items()}
         for p in patches.values():
             self.addCleanup(p.stop)
 
-    def run_it(self, only=None):
-        return ns.cmd_run(Namespace(dry_run=False, only=only))
+    def run_it(self, only=None, if_awake=False):
+        return ns.cmd_run(Namespace(dry_run=False, only=only, if_awake=if_awake))
 
     def test_no_jobs_no_wake(self):
         self.awake = False
@@ -147,9 +205,79 @@ class TestFlow(unittest.TestCase):
 
     def test_dry_run_touches_nothing(self):
         make_job(self.home / "jobs", "a")
-        self.assertEqual(ns.cmd_run(Namespace(dry_run=True, only=None)), 0)
+        self.assertEqual(ns.cmd_run(Namespace(dry_run=True, only=None, if_awake=False)), 0)
         self.assertEqual(self.calls, [])
         self.assertFalse((self.home / "runs").exists())
+
+    def test_if_awake_leaves_jobs_when_pc_asleep(self):
+        make_job(self.home / "jobs", "a")
+        self.awake = False
+        self.assertEqual(self.run_it(if_awake=True), 0)
+        self.m["wake"].assert_not_called()
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.home / "runs").exists())
+        self.assertFalse((self.home / ".lock").exists())
+        self.m["notify"].assert_not_called()
+
+    def test_if_awake_runs_when_pc_awake(self):
+        make_job(self.home / "jobs", "a")
+        self.assertEqual(self.run_it(if_awake=True), 0)
+        self.assertEqual(self.calls, ["status", "on", "off"])
+
+    def test_without_if_awake_pc_is_woken(self):
+        make_job(self.home / "jobs", "a")
+        self.awake = False
+        self.run_it()
+        self.m["wake"].assert_called_once()
+
+    def test_only_names_the_run_folder(self):
+        make_job(self.home / "jobs", "a")
+        make_job(self.home / "jobs", "b")
+        self.assertEqual(self.run_it(only="b"), 0)
+        names = [p.name for p in (self.home / "runs").iterdir() if p.name != "latest"]
+        self.assertEqual(len(names), 1)
+        self.assertRegex(names[0], r"^\d{4}-\d{2}-\d{2}_\d{4}-b$")
+
+    def test_run_folder_without_only_has_no_suffix(self):
+        make_job(self.home / "jobs", "a")
+        self.run_it()
+        names = [p.name for p in (self.home / "runs").iterdir() if p.name != "latest"]
+        self.assertRegex(names[0], r"^\d{4}-\d{2}-\d{2}_\d{4}$")
+
+    def test_if_awake_too_close_to_nightly_run(self):
+        make_job(self.home / "jobs", "a")
+        self.m["budget"].return_value = ns.MIN_ONE_OFF - 1
+        self.assertEqual(self.run_it(if_awake=True), 0)
+        self.assertEqual(self.calls, [])
+        self.assertFalse((self.home / ".lock").exists())
+        self.assertFalse((self.home / "runs").exists())
+        self.m["notify"].assert_not_called()
+
+    def test_if_awake_passes_stop_time_to_jobs(self):
+        make_job(self.home / "jobs", "a")
+        seen = []
+
+        def fake_run(job, d, c, ev, stop_at=None):
+            seen.append(stop_at)
+            return ns.Result(job.name, "ok", 1)
+
+        self.m["budget"].return_value = 1000.0
+        before = time.time()
+        with mock.patch.object(ns, "run_job", fake_run):
+            self.run_it(if_awake=True)
+        self.assertTrue(before + 1000 <= seen[0] <= time.time() + 1000)
+
+    def test_job_after_stop_time_is_skipped(self):
+        make_job(self.home / "jobs", "a")
+        self.m["budget"].return_value = -1.0
+        with mock.patch.object(ns, "MIN_ONE_OFF", -10):
+            self.assertEqual(self.run_it(if_awake=True), 0)
+        self.assertIn("skipped: nightly run is next", (self.home / "runs" / "latest" / "report.md").read_text())
+
+    def test_without_if_awake_budget_is_never_checked(self):
+        make_job(self.home / "jobs", "a")
+        self.run_it()
+        self.m["budget"].assert_not_called()
 
     def test_game_at_start_aborts_without_on(self):
         make_job(self.home / "jobs", "a")
@@ -188,7 +316,7 @@ class TestFlow(unittest.TestCase):
 
     def test_timeout_job_marked_in_report(self):
         make_job(self.home / "jobs", "a")
-        with mock.patch.object(ns, "run_job", lambda j, d, c, ev: ns.Result(j.name, "timeout", 5400)):
+        with mock.patch.object(ns, "run_job", lambda j, d, c, ev, stop_at=None: ns.Result(j.name, "timeout", 5400)):
             self.assertEqual(self.run_it(), 0)
         self.assertIn("timeout", (self.home / "runs" / "latest" / "report.md").read_text())
 
@@ -196,7 +324,7 @@ class TestFlow(unittest.TestCase):
         make_job(self.home / "jobs", "a")
         make_job(self.home / "jobs", "b")
 
-        def fake_run(job, d, c, ev):
+        def fake_run(job, d, c, ev, stop_at=None):
             ev.set()
             return ns.Result(job.name, "stopped: game started", 1)
 

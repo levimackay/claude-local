@@ -11,7 +11,8 @@ from pathlib import Path
 DEFAULT_HOSTS = "levimackay@192.168.0.113,levimackay@100.104.53.47"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
             "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=3"]
-RUN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{4}$")
+RUN_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{4}(-[A-Za-z0-9_.-]+)?$")
+NIGHT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{4}$")
 STALE_HOURS = 26
 FAST_SECONDS = 5
 MAX_FILES = 12
@@ -161,7 +162,7 @@ def list_runs():
 
 def run_start(name):
     if RUN_RE.match(name):
-        return datetime.strptime(name, "%Y-%m-%d_%H%M")
+        return datetime.strptime(name[:15], "%Y-%m-%d_%H%M")
     return None
 
 
@@ -169,6 +170,8 @@ def run_start(name):
 
 def job_flags(job, files):
     flags = []
+    if job["status"] == "ok" and job["summary"].lower().startswith("nothing to do"):
+        return flags
     if job["status"] not in ("ok", "manual"):
         flags.append("NOT_OK")
     if job["status"] == "ok":
@@ -249,7 +252,7 @@ def read_checked():
 
 
 def no_run_last_night(names, now):
-    starts = [run_start(n) for n in names if run_start(n)]
+    starts = [run_start(n) for n in names if NIGHT_RE.match(n)]
     return not starts or max(starts) < now - timedelta(hours=STALE_HOURS)
 
 

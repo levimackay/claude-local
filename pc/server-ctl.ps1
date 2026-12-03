@@ -92,6 +92,9 @@ switch ($Command) {
       Out-Json ([ordered]@{ ok = $true; state = $state })
       break
     }
+    # AMD Chat holds ~0.8 GB of VRAM. With it open the model spills into
+    # shared memory and prompt processing drops from ~1000 to ~250 tok/s.
+    Get-Process AMDChat -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-ScheduledTask -TaskName $TaskName
     Out-Json ([ordered]@{ ok = $true; state = 'loading' })
   }

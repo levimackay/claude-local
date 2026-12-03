@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Morning health check of the owner's public GitHub repos.
+
+Lists repos, keeps a shallow clone of each, scans locally for secrets, sends a masked
+context pack to the local model, and writes report.md and summary.txt.
+
+Environment: NS_LLM_BASE, NS_MODEL, NS_OUT, NS_HOME, NS_JOB_DIR.
+Optional: NS_REPO_LIMIT (cap on repos), NS_CLONE_BASE (clone from somewhere other than
+https://github.com), and a repos.txt file in the job dir (one owner/name per line) that
+replaces the API listing.
+"""
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "_lib"))
+import nslib  # noqa: E402
+
+OWNER = "levimackay"
+API_URL = "https://api.github.com/users/%s/repos?per_page=100&type=owner" % OWNER
+USER_AGENT = "nightshift-report"
+TOKEN_BUDGET = 60000
+CHARS_PER_TOKEN = 3.5
+MAX_FILE_BYTES = 200 * 1024
+README_SHARE = 0.5
+TREE_LINES = 600
+
+SKIP_DIRS = {
+    ".git", "node_modules", "dist", "build", ".next", "vendor", "__pycache__", ".venv", "venv",
+    ".idea", ".gradle", "Pods", "DerivedData", "target", ".cache", "coverage", ".turbo",
+    ".svelte-kit", ".nuxt",
+}
+LOCKFILES = {
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Cargo.lock", "Gemfile.lock",
+    "composer.lock", "go.sum", "Pipfile.lock", "bun.lockb", "uv.lock", "Package.resolved", "pubspec.lock",
+}
+BINARY_EXT = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".bmp", ".tiff", ".heic", ".psd", ".avif",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".zip", ".gz", ".tar", ".tgz", ".7z", ".rar", ".bz2", ".xz",
+    ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".class", ".jar", ".pyc", ".bin", ".wasm",
+    ".mp3", ".mp4", ".mov", ".wav", ".avi", ".webm", ".pdf", ".sqlite", ".db", ".map",
+}
+
+ENTRY_NAMES = {
+    "main", "index", "app", "server", "cli", "__main__", "manage", "run", "program", "lib", "mod",
+    "setup", "bootstrap",
+}
+CONFIG_NAMES = {
+    "package.json", "pyproject.toml", "cargo.toml", "go.mod", "requirements.txt", "makefile",
+    "dockerfile", "setup.py", "setup.cfg", "tsconfig.json", "package.swift", "pom.xml",
+    "build.gradle", "gemfile", "composer.json", "docker-compose.yml", "docker-compose.yaml",
+    "pubspec.yaml", "vite.config.ts", "vite.config.js", "next.config.js", "next.config.mjs",
+}
+
+
+# --------------------------------------------------------------------------- secrets
+
+_PEM = r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----.{0,6000}?(?:-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|\Z)"
+SECRET_PATTERNS = [
+    ("AWS access key ID", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), 0),
+    ("AWS secret access key",
+     re.compile(r"(?i)aws_?secret_?(?:access_?)?key[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9/+=]{40})(?![A-Za-z0-9/+=])"), 1),
+    ("private key", re.compile(_PEM, re.S), 0),
+    ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"), 0),
+    ("GitHub fine-grained token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"), 0),
+    ("API key (sk- style)", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}"), 0),
+    ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9\-]{10,}"), 0),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"), 0),
+    ("Stripe live key", re.compile(r"\b[sr]k_live_[0-9A-Za-z]{16,}\b"), 0),
+]
+_PLACEHOLDER = re.compile(r"(?i)^(?:sk-)?[x*.\-_0]+$|example|your[-_]?|placeholder|redacted")
+ENV_SAFE_SUFFIX = {"example", "sample", "template", "dist", "defaults", "schema"}
+
+
+def secret_spans(text):
+    """Non-overlapping (start, end, kind) spans of likely secret values."""
+    spans = []
+    for kind, rx, group in SECRET_PATTERNS:
+        for m in rx.finditer(text):
+            s, e = m.span(group)
+            if s < 0:
+                continue
+            value = text[s:e]
+            if kind != "private key" and _PLACEHOLDER.search(value):
+                continue
+            spans.append((s, e, kind))
+    spans.sort()
+    merged = []
+    for s, e, k in spans:
+        if merged and s < merged[-1][1]:
+            continue
+        merged.append((s, e, k))
+    return merged
+
+
+def scan_text(text):
+    """List of (line_number, kind). Never returns the matched value."""
+    return [(text.count("\n", 0, s) + 1, kind) for s, _e, kind in secret_spans(text)]
+
+
+def mask_secrets(text):
+    spans = secret_spans(text)
+    for s, e, kind in reversed(spans):
+        text = text[:s] + "[REDACTED:%s]" % kind + text[e:]
+    return text
+
+
+def is_env_file(name):
+    if name == ".env":
+        return True
+    if name.startswith(".env."):
+        return name.rsplit(".", 1)[1].lower() not in ENV_SAFE_SUFFIX
+    return False
+
+
+# --------------------------------------------------------------------------- files
+
+def collect_files(root):
+    """Sorted (relative_path, size) for every regular file outside skipped directories."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            try:
+                found.append((rel, os.path.getsize(full)))
+            except OSError:
+                continue
+    found.sort()
+    return found
+
+
+def read_text(root, rel):
+    try:
+        with open(os.path.join(root, rel), "rb") as f:
+            data = f.read(MAX_FILE_BYTES + 1)
+    except OSError:
+        return None
+    if b"\0" in data[:8000]:
+        return None
+    return data.decode("utf-8", "replace")
+
+
+def _skip_name(rel):
+    name = rel.rsplit("/", 1)[-1]
+    low = name.lower()
+    if name in LOCKFILES or low == ".ds_store":
+        return True
+    if low.endswith(".min.js") or low.endswith(".min.css"):
+        return True
+    ext = os.path.splitext(low)[1]
+    return ext in BINARY_EXT
+
+
+def packable(rel, size):
+    name = rel.rsplit("/", 1)[-1]
+    return size <= MAX_FILE_BYTES and not _skip_name(rel) and not is_env_file(name)
+
+
+def priority(rel):
+    parts = rel.split("/")
+    name = parts[-1].lower()
+    stem = os.path.splitext(name)[0]
+    depth = len(parts) - 1
+    is_test = (
+        any(p.lower() in ("test", "tests", "__tests__", "spec", "specs") for p in parts[:-1])
+        or stem.startswith("test_") or stem.endswith("_test") or ".test." in name or ".spec." in name
+    )
+    if stem in ENTRY_NAMES and depth <= 2 and not is_test:
+        return 0
+    if name in CONFIG_NAMES or name.endswith(".csproj"):
+        return 1
+    if is_test:
+        return 2
+    return 3
+
+
+def find_readme(files):
+    best = None
+    for rel, size in files:
+        if "/" in rel or not rel.lower().startswith("readme"):
+            continue
+        if best is None or rel.lower().startswith("readme.md"):
+            best = rel
+    return best
+
+
+def est_tokens(text):
+    return len(text) / CHARS_PER_TOKEN
+
+
+def scan_repo(root, files):
+    """Secret findings for the whole repo as (path, line, kind). Values are never kept."""
+    findings = []
+    for rel, size in files:
+        name = rel.rsplit("/", 1)[-1]
+        if is_env_file(name):
+            findings.append((rel, 1, ".env file committed"))
+            continue
+        if size > MAX_FILE_BYTES or _skip_name(rel):
+            continue
+        text = read_text(root, rel)
+        if text is None:
+            continue
+        for line, kind in scan_text(text):
+            findings.append((rel, line, kind))
+    return findings
+
+
+def build_pack(root, files, budget_tokens=TOKEN_BUDGET):
+    """Masked context text and the list of source files included."""
+    budget_chars = int(budget_tokens * CHARS_PER_TOKEN)
+    parts = []
+    used = 0
+
+    readme = find_readme(files)
+    readme_text = ""
+    if readme:
+        raw = read_text(root, readme) or ""
+        readme_text = mask_secrets(raw)
+        cap = int(budget_chars * README_SHARE)
+        if len(readme_text) > cap:
+            readme_text = readme_text[:cap] + "\n[README truncated]"
+        block = "# README (%s)\n%s\n\n" % (readme, readme_text)
+        parts.append(block)
+        used += len(block)
+
+    kept = [(rel, size) for rel, size in files if packable(rel, size)]
+    tree = [rel for rel, _ in kept]
+    shown = tree[:TREE_LINES]
+    tree_text = "# FILE TREE\n" + "\n".join(shown)
+    if len(tree) > len(shown):
+        tree_text += "\n... %d more files" % (len(tree) - len(shown))
+    tree_text += "\n\n"
+    parts.append(tree_text)
+    used += len(tree_text)
+
+    parts.append("# SOURCE FILES\n")
+    used += len(parts[-1])
+    included = []
+    candidates = [rel for rel, _ in kept if rel != readme]
+    candidates.sort(key=lambda r: (priority(r), r.count("/"), r))
+    for rel in candidates:
+        remaining = budget_chars - used
+        if remaining < 500:
+            break
+        text = read_text(root, rel)
+        if text is None or not text.strip():
+            continue
+        block = "=== %s ===\n%s\n\n" % (rel, mask_secrets(text))
+        if len(block) <= remaining:
+            parts.append(block)
+            used += len(block)
+            included.append(rel)
+        elif remaining >= 4000:
+            parts.append(block[: remaining - 20] + "\n[truncated]\n\n")
+            included.append(rel)
+            used = budget_chars
+            break
+    return "".join(parts), included
+
+
+# --------------------------------------------------------------------------- repos and git
+
+def list_repos(job_dir):
+    override = os.path.join(job_dir, "repos.txt")
+    names = []
+    if os.path.isfile(override):
+        with open(override, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "/" in line:
+                    names.append(line)
+    else:
+        page = 1
+        while page <= 5:
+            data = nslib.http_get_json(API_URL + "&page=%d" % page, headers={"User-Agent": USER_AGENT})
+            if not isinstance(data, list):
+                raise RuntimeError("unexpected response from the repo listing")
+            for r in data:
+                if not isinstance(r, dict) or r.get("fork") or r.get("archived"):
+                    continue
+                if r.get("full_name"):
+                    names.append(r["full_name"])
+            if len(data) < 100:
+                break
+            page += 1
+    limit = os.environ.get("NS_REPO_LIMIT", "").strip()
+    if limit.isdigit() and int(limit) > 0:
+        names = names[: int(limit)]
+    return names
+
+
+def clone_url(full_name):
+    base = os.environ.get("NS_CLONE_BASE", "https://github.com").rstrip("/")
+    return "%s/%s.git" % (base, full_name)
+
+
+def _git(args, cwd=None, timeout=300):
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    return subprocess.run(["git"] + args, cwd=cwd, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def sync_repo(full_name, dest):
+    """Shallow clone, or fetch and reset when a cache copy exists."""
+    if os.path.isdir(os.path.join(dest, ".git")):
+        r = _git(["fetch", "--depth", "1", "--quiet", "origin"], cwd=dest)
+        if r.returncode == 0:
+            r = _git(["reset", "--hard", "--quiet", "origin/HEAD"], cwd=dest)
+            if r.returncode != 0:
+                r = _git(["reset", "--hard", "--quiet", "FETCH_HEAD"], cwd=dest)
+            if r.returncode == 0:
+                return
+        shutil.rmtree(dest, ignore_errors=True)
+    elif os.path.exists(dest):
+        shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    r = _git(["clone", "--depth", "1", "--quiet", clone_url(full_name), dest])
+    if r.returncode != 0:
+        raise RuntimeError("git clone failed: %s" % (r.stderr.strip().splitlines() or ["unknown error"])[-1])
+
+
+# --------------------------------------------------------------------------- model
+
+REVIEW_INSTRUCTIONS = (
+    "Above is a snapshot of the repository %s: README, file tree and source files. "
+    "Anything that looked like a secret was replaced with [REDACTED:...]; do not mention it.\n\n"
+    "Answer in under 250 words, exactly in this format:\n"
+    "DESCRIPTION: one line saying what this repo is\n"
+    "PROBLEMS:\n"
+    "1. <problem> (path/to/file)\n"
+    "2. <problem> (path/to/file)\n"
+    "3. <problem> (path/to/file)\n"
+    "PORTFOLIO-READY: yes or no, then a dash and one reason\n\n"
+    "The 3 problems are the most important ones: bugs, missing tests, README instructions that "
+    "do not match the code, security smells. Cite real file paths from the snapshot."
+)
+
+
+def review_messages(full_name, pack):
+    return [
+        {"role": "system", "content": "You review software repositories for their owner. Be concrete and brief."},
+        {"role": "user", "content": pack + "\n\n" + REVIEW_INSTRUCTIONS % full_name},
+    ]
+
+
+def parse_problems(text):
+    """Problem lines from the PROBLEMS section of a review."""
+    problems = []
+    for line in text.splitlines():
+        m = re.match(r"\s*(?:\d+[.)]|[-*])\s+(.*\S)", line)
+        if m:
+            problems.append(m.group(1).strip())
+    return problems[:3]
+
+
+def review_repo(full_name, cache_dir):
+    name = full_name.split("/", 1)[1]
+    dest = os.path.join(cache_dir, name)
+    sync_repo(full_name, dest)
+    files = collect_files(dest)
+    findings = scan_repo(dest, files)
+    pack, included = build_pack(dest, files)
+    nslib.log("  %s: %d files, pack ~%d tokens, %d possible secrets"
+              % (full_name, len(files), est_tokens(pack), len(findings)))
+    text = nslib.chat(review_messages(full_name, pack), temperature=0.2, max_tokens=700)
+    return {"name": full_name, "findings": findings, "review": mask_secrets(text),
+            "problems": parse_problems(text), "included": included}
+
+
+def pick_top_issue(results):
+    secret_repos = [r for r in results if r["findings"]]
+    if secret_repos:
+        r = secret_repos[0]
+        path, line, kind = r["findings"][0]
+        extra = sum(len(x["findings"]) for x in secret_repos) - 1
+        s = "Possible %s in %s at %s:%d" % (kind, r["name"], path, line)
+        return s + (" (+%d more)" % extra if extra else "")
+    cands = [(r["name"], r["problems"][0]) for r in results if r["problems"]]
+    if not cands:
+        return ""
+    choice = 0
+    if len(cands) > 1:
+        listing = "\n".join("%d. %s: %s" % (i + 1, n, p) for i, (n, p) in enumerate(cands))
+        try:
+            reply = nslib.chat(
+                [{"role": "user", "content": "Which single problem below is the most serious? "
+                  "Reply with its number only.\n\n" + listing}],
+                temperature=0.0, max_tokens=16)
+            m = re.search(r"\d+", reply)
+            if m and 1 <= int(m.group(0)) <= len(cands):
+                choice = int(m.group(0)) - 1
+        except Exception as e:
+            nslib.log("top issue pick failed: %s" % e)
+    n, p = cands[choice]
+    return "%s: %s" % (n, p)
+
+
+def write_report(out_dir, results, errors):
+    lines = ["# Repo health report", ""]
+    with_secrets = [r["name"] for r in results if r["findings"]]
+    if with_secrets:
+        lines += ["Repos with possible secrets: " + ", ".join(with_secrets), ""]
+    for r in results:
+        lines += ["## " + r["name"], ""]
+        if r["findings"]:
+            lines += ["Possible secrets (location only, values withheld):", ""]
+            shown = r["findings"][:50]
+            lines += ["- %s:%d — %s" % f for f in shown]
+            if len(r["findings"]) > len(shown):
+                lines.append("- ... and %d more" % (len(r["findings"]) - len(shown)))
+            lines.append("")
+        lines += [r["review"].strip(), ""]
+    if errors:
+        lines += ["## Not reviewed", ""] + ["- %s — %s" % e for e in errors] + [""]
+    with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
+def run_report(out_dir, home, job_dir, deadline=None):
+    names = list_repos(job_dir)
+    cache_dir = os.path.join(home, "cache", "repos")
+    os.makedirs(cache_dir, exist_ok=True)
+    results, errors = [], []
+    for full_name in names:
+        if deadline is not None and nslib.time.monotonic() > deadline:
+            errors.append((full_name, "skipped, out of time"))
+            continue
+        nslib.log("reviewing %s" % full_name)
+        try:
+            results.append(review_repo(full_name, cache_dir))
+        except Exception as e:
+            nslib.log("  failed: %s" % e)
+            errors.append((full_name, str(e)[:200]))
+    write_report(out_dir, results, errors)
+    with_secrets = sum(1 for r in results if r["findings"])
+    lines = ["Reviewed %d repos, %d with possible secrets" % (len(results), with_secrets)]
+    top = pick_top_issue(results) if results else ""
+    if top:
+        lines.append(re.sub(r"\s+", " ", top)[:180])
+    nslib.write_summary(out_dir, lines)
+    return len(results)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Review the owner's public GitHub repos with the local model. "
+                    "Needs NS_LLM_BASE, NS_MODEL, NS_OUT and NS_HOME in the environment. "
+                    "Optional: NS_REPO_LIMIT, NS_CLONE_BASE, and repos.txt in the job dir."
+    )
+    ap.parse_args(argv)
+    out = os.environ.get("NS_OUT")
+    if not out:
+        print("NS_OUT is not set", file=sys.stderr)
+        return 2
+    os.makedirs(out, exist_ok=True)
+    home = os.environ.get("NS_HOME") or os.path.expanduser("~/nightshift")
+    job_dir = os.environ.get("NS_JOB_DIR", HERE)
+    deadline = nslib.soft_deadline(job_dir)
+    return 0 if run_report(out, home, job_dir, deadline) > 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

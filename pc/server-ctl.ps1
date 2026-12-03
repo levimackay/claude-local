@@ -40,6 +40,14 @@ $GameExeNames = @(
   'RainbowSix_BE'
 )
 $GamePathPattern = '\\steamapps\\common\\|\\Epic Games\\|\\XboxGames\\|\\Ubisoft Game Launcher\\games\\|\\EA Games\\|\\GOG Galaxy\\Games\\'
+# Installed through Steam but always running and light on VRAM, so the path
+# rule above would otherwise block the server all day.
+$NotGameExeNames = @(
+  'wallpaper32',
+  'wallpaper64',
+  'webwallpaper32',
+  'ui32'
+)
 
 function Out-Json($obj) {
   $obj | ConvertTo-Json -Compress
@@ -48,6 +56,7 @@ function Out-Json($obj) {
 function Get-RunningGame {
   foreach ($p in Get-Process -ErrorAction SilentlyContinue) {
     if ($GameExeNames -contains $p.ProcessName) { return $p.ProcessName }
+    if ($NotGameExeNames -contains $p.ProcessName) { continue }
     $path = $null
     try { $path = $p.Path } catch { }
     if ($path -and $path -match $GamePathPattern) { return $p.ProcessName }

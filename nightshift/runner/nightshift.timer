@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the night shift at 1 AM
+
+[Timer]
+OnCalendar=*-*-* 01:00:00
+Persistent=false
+
+[Install]
+WantedBy=timers.target

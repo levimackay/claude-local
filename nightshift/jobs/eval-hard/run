@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Runs the hard coding test (bench/coding-eval-hard) against the PC's model
+# through Claude Code, the same way claude-local does on the Mac, and writes
+# the score to summary.txt.
+set -u
+BENCH="${NS_BENCH:-$NS_HOME/bench/coding-eval-hard}"
+if [ ! -f "$BENCH/run.py" ]; then
+  echo "bench not found at $BENCH"
+  echo "eval-hard: bench not found at $BENCH" > "$NS_OUT/summary.txt"
+  exit 1
+fi
+
+rm -rf "$NS_OUT/bench"
+mkdir -p "$NS_OUT/bench" "$NS_OUT/bin" "$NS_HOME/claude-config"
+cp -R "$BENCH/run.py" "$BENCH/grade_runner.py" "$BENCH/tasks" "$NS_OUT/bench/"
+
+cat > "$NS_OUT/bin/claude-local" <<SHIM
+#!/usr/bin/env bash
+unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
+export CLAUDE_CONFIG_DIR="$NS_HOME/claude-config"
+export ANTHROPIC_BASE_URL="$NS_LLM_BASE"
+export ANTHROPIC_AUTH_TOKEN=llama
+export ANTHROPIC_MODEL="$NS_MODEL"
+export ANTHROPIC_SMALL_FAST_MODEL="$NS_MODEL"
+export ANTHROPIC_DEFAULT_HAIKU_MODEL="$NS_MODEL"
+export ANTHROPIC_DEFAULT_SONNET_MODEL="$NS_MODEL"
+export ANTHROPIC_DEFAULT_OPUS_MODEL="$NS_MODEL"
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$(( NS_CTX - 10000 ))
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
+export MAX_THINKING_TOKENS=0
+export DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1 DISABLE_ERROR_REPORTING=1
+export DISABLE_NON_ESSENTIAL_MODEL_CALLS=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+exec claude --model "$NS_MODEL" --strict-mcp-config "\$@"
+SHIM
+chmod +x "$NS_OUT/bin/claude-local"
+
+cd "$NS_OUT/bench"
+export PATH="$NS_OUT/bin:$PATH"
+python3 run.py --label nightly --cmd claude-local --timeout "${NS_TASK_TIMEOUT:-1200}" ${NS_EVAL_TASKS:+--tasks "$NS_EVAL_TASKS"} 2>&1 | tee "$NS_OUT/eval.out"
+code=${PIPESTATUS[0]}
+total=$(grep -E '^TOTAL' "$NS_OUT/eval.out" | tail -1 | tr -s ' ')
+echo "Hard coding test: ${total:-no result (exit $code)}" > "$NS_OUT/summary.txt"
+exit $code

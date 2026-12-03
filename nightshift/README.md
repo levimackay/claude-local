@@ -1,0 +1,49 @@
+# Night shift
+
+A small runner that uses the gaming PC's local model while you sleep.
+
+1. A timer on the Pi starts the runner at 1 AM.
+2. It finds the jobs in `~/nightshift/jobs/`. No jobs, nothing happens and the PC stays asleep.
+3. The PC wakes itself at 12:55 AM with a Windows wake timer (the Pi reaches it over Tailscale, so Wake-on-LAN can't cross).
+4. If a game is running it stops and reports "PC busy". It never touches the server then.
+5. Otherwise it starts the model server and opens an SSH tunnel to it.
+6. It runs the jobs one at a time, in name order, with a time limit each.
+7. While jobs run it checks every minute for a game. If one starts, the current job is stopped and the rest are skipped.
+8. At the end it closes the tunnel, turns the server off if it started it, and asks the PC to sleep. The PC only sleeps if its wake timer woke it and nobody is using it.
+9. It writes a report and, if configured, sends a short phone notification.
+
+## Install
+
+On the Pi, with this folder at `~/nightshift/runner/`:
+
+    cd ~/nightshift/runner && ./install.sh
+
+Edit `~/nightshift/config` (see `config.example`). Check things with:
+
+    python3 nightshift.py status
+    python3 nightshift.py run --dry-run
+
+`python3 nightshift.py wake` wakes the PC and waits. `run --only NAME` runs one job.
+
+## Add a job
+
+Make a folder `~/nightshift/jobs/<name>/` with an executable file called `run`.
+Optional files: `timeout_min` (a whole number, default 90) and `disabled` (its
+presence skips the job).
+
+The job runs inside its own folder with these environment variables:
+
+- `NS_LLM_BASE` the model server address (an OpenAI-style API)
+- `NS_MODEL` model alias, `NS_CTX` context size
+- `NS_OUT` a folder for this job's output in tonight's run
+- `NS_HOME` the nightshift folder, `NS_JOB_DIR` the job's own folder
+
+Everything the job prints goes to `log.txt` in `NS_OUT`. To show something in the
+report and notification, write up to three lines to `$NS_OUT/summary.txt`.
+Exit 0 means success. Only the summary lines are ever sent in a notification.
+
+## Where reports go
+
+`~/nightshift/runs/<date>_<time>/report.md`, with each job's folder and `log.txt`
+beside it and the runner's own `runner.log`. `~/nightshift/runs/latest` points at
+the newest run. Set `NTFY_TOPIC` in the config to get a short summary on your phone.

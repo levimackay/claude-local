@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""SQL interview drills: build a seeded SQLite database, have the local model write
+questions with answers, keep only the ones that verify, and write practice files.
+
+Environment (set by the runner): NS_LLM_BASE, NS_MODEL, NS_OUT, NS_JOB_DIR.
+"""
+import argparse
+import datetime
+import os
+import random
+import re
+import sqlite3
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "_lib"))
+import nslib  # noqa: E402
+
+TODAY = "2025-12-31"
+MAX_ROWS = 1000
+QUERY_SECONDS = 5.0
+DIFFICULTIES = ["easy", "medium", "hard"]
+
+SCHEMA = """CREATE TABLE members (
+  member_id INTEGER PRIMARY KEY,
+  full_name TEXT NOT NULL,
+  email TEXT NOT NULL,
+  join_date TEXT NOT NULL,            -- 'YYYY-MM-DD'
+  status TEXT NOT NULL,               -- 'active', 'inactive' or 'cancelled'
+  referred_by INTEGER REFERENCES members(member_id),  -- NULL when not referred
+  region TEXT                         -- 'West', 'Mountain', 'Midwest', 'South', 'Northeast'; NULL for a few
+);
+CREATE TABLE products (
+  product_id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL,
+  price REAL NOT NULL,
+  active INTEGER NOT NULL             -- 1 or 0
+);
+CREATE TABLE orders (
+  order_id INTEGER PRIMARY KEY,
+  member_id INTEGER NOT NULL REFERENCES members(member_id),
+  order_date TEXT NOT NULL,           -- 'YYYY-MM-DD'
+  status TEXT NOT NULL,               -- 'completed', 'cancelled' or 'pending'
+  channel TEXT NOT NULL,              -- 'web', 'phone' or 'autoship'
+  discount_pct REAL                   -- NULL when no discount
+);
+CREATE TABLE order_items (
+  order_item_id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(order_id),
+  product_id INTEGER NOT NULL REFERENCES products(product_id),
+  quantity INTEGER NOT NULL,
+  unit_price REAL NOT NULL
+);
+CREATE TABLE autoship_subscriptions (
+  subscription_id INTEGER PRIMARY KEY,
+  member_id INTEGER NOT NULL REFERENCES members(member_id),
+  product_id INTEGER NOT NULL REFERENCES products(product_id),
+  frequency_days INTEGER NOT NULL,
+  start_date TEXT NOT NULL,
+  next_date TEXT,                     -- NULL once cancelled
+  status TEXT NOT NULL                -- 'active', 'paused' or 'cancelled'
+);
+CREATE TABLE shipments (
+  shipment_id INTEGER PRIMARY KEY,
+  order_id INTEGER NOT NULL REFERENCES orders(order_id),
+  shipped_date TEXT,                  -- NULL until shipped
+  delivered_date TEXT,                -- NULL until delivered
+  carrier TEXT                        -- 'UPS', 'FedEx' or 'USPS'; NULL for a few
+);
+"""
+
+# --------------------------------------------------------------------------- seed
+
+FIRST = ["Ava", "Liam", "Noah", "Emma", "Olivia", "Mason", "Sophia", "Lucas", "Mia", "Ethan",
+         "Amelia", "James", "Harper", "Henry", "Ella", "Jack", "Grace", "Owen", "Chloe", "Wyatt"]
+LAST = ["Anderson", "Bennett", "Carter", "Dalton", "Ellis", "Foster", "Grant", "Hayes", "Ingram",
+        "Jensen", "Keller", "Larsen", "Mitchell", "Nelson", "Owens", "Parker", "Quinn", "Reed",
+        "Sutton", "Turner"]
+REGIONS = ["West", "Mountain", "Midwest", "South", "Northeast"]
+CATEGORIES = ["Supplements", "Skincare", "Nutrition", "Home Care", "Weight Management", "Essential Oils"]
+NOUNS = {
+    "Supplements": "Daily Capsules",
+    "Skincare": "Renewal Cream",
+    "Nutrition": "Protein Blend",
+    "Home Care": "Surface Cleaner",
+    "Weight Management": "Meal Shake",
+    "Essential Oils": "Calming Oil",
+}
+ADJS = ["Classic", "Pure", "Advanced", "Gentle", "Ultra", "Natural", "Select", "Revive"]
+CARRIERS = ["UPS", "FedEx", "USPS"]
+
+
+def _d(s):
+    return datetime.date.fromisoformat(s)
+
+
+def build_db(path, seed=42):
+    """Create the practice database at `path`. Same seed gives the same data."""
+    if os.path.exists(path):
+        os.remove(path)
+    rng = random.Random(seed)
+    conn = sqlite3.connect(path)
+    conn.executescript(SCHEMA)
+    today = _d(TODAY)
+
+    # members
+    members = []
+    for mid in range(1, 201):
+        join = _d("2023-07-01") + datetime.timedelta(days=rng.randint(0, 853))
+        roll = rng.random()
+        status = "active" if roll < 0.70 else ("inactive" if roll < 0.85 else "cancelled")
+        referred = rng.randint(1, mid - 1) if mid > 1 and rng.random() < 0.35 else None
+        region = None if rng.random() < 0.04 else rng.choice(REGIONS)
+        name = "%s %s" % (rng.choice(FIRST), rng.choice(LAST))
+        members.append((mid, name, "member%d@example.com" % mid, join.isoformat(), status, referred, region))
+    conn.executemany("INSERT INTO members VALUES (?,?,?,?,?,?,?)", members)
+    join_of = {m[0]: _d(m[3]) for m in members}
+
+    # products
+    products = []
+    pid = 0
+    for ci, cat in enumerate(CATEGORIES):
+        count = 7 if ci < 4 else 6
+        for k in range(count):
+            pid += 1
+            price = round(rng.uniform(9, 120), 2)
+            active = 0 if rng.random() < 0.10 else 1
+            products.append((pid, "%s %s" % (ADJS[k], NOUNS[cat]), cat, price, active))
+    conn.executemany("INSERT INTO products VALUES (?,?,?,?,?)", products)
+    price_of = {p[0]: p[3] for p in products}
+    active_ids = [p[0] for p in products if p[4] == 1]
+
+    # orders: about 15 percent of members never order
+    buyers = [m[0] for m in members if rng.random() < 0.85]
+    weights = [rng.randint(1, 6) for _ in buyers]
+    window_start = _d("2024-01-01")
+    pairs = []
+    for _ in range(1500):
+        mid = rng.choices(buyers, weights)[0]
+        lo = max(join_of[mid], window_start)
+        span = (today - lo).days
+        pairs.append((lo + datetime.timedelta(days=rng.randint(0, span)), mid))
+    pairs.sort(key=lambda p: (p[0], p[1]))
+
+    orders, items, shipments = [], [], []
+    item_id = 0
+    ship_id = 0
+    recent = _d("2025-12-01")
+    for oid, (odate, mid) in enumerate(pairs, start=1):
+        r = rng.random()
+        if odate > recent:
+            status = "completed" if r < 0.5 else ("pending" if r < 0.9 else "cancelled")
+        else:
+            status = "completed" if r < 0.92 else "cancelled"
+        r = rng.random()
+        channel = "web" if r < 0.60 else ("phone" if r < 0.75 else "autoship")
+        discount = None if rng.random() < 0.70 else rng.choice([5.0, 10.0, 15.0, 20.0])
+        orders.append((oid, mid, odate.isoformat(), status, channel, discount))
+        for p in rng.sample(range(1, 41), rng.randint(1, 4)):
+            item_id += 1
+            unit = round(price_of[p] * rng.choice([1, 1, 1, 0.9]), 2)
+            items.append((item_id, oid, p, rng.randint(1, 3), unit))
+        if status == "completed" and rng.random() < 0.97:
+            ship_id += 1
+            shipped = odate + datetime.timedelta(days=rng.randint(1, 3))
+            delivered = shipped + datetime.timedelta(days=rng.randint(2, 7))
+            sd = shipped.isoformat() if shipped <= today else None
+            dd = delivered.isoformat() if (delivered <= today and rng.random() > 0.03) else None
+            carrier = None if rng.random() < 0.02 else rng.choice(CARRIERS)
+            shipments.append((ship_id, oid, sd, dd, carrier))
+    conn.executemany("INSERT INTO orders VALUES (?,?,?,?,?,?)", orders)
+    conn.executemany("INSERT INTO order_items VALUES (?,?,?,?,?)", items)
+    conn.executemany("INSERT INTO shipments VALUES (?,?,?,?,?)", shipments)
+
+    # autoship subscriptions, including paused and cancelled ones
+    subs = []
+    seen = set()
+    sid = 0
+    while len(subs) < 120:
+        mid = rng.randint(1, 200)
+        p = rng.choice(active_ids)
+        if (mid, p) in seen:
+            continue
+        seen.add((mid, p))
+        sid += 1
+        freq = rng.choice([30, 45, 60, 90])
+        lo = join_of[mid]
+        hi = _d("2025-11-01")
+        start = lo + datetime.timedelta(days=rng.randint(0, max(0, (hi - lo).days)))
+        r = rng.random()
+        status = "active" if r < 0.70 else ("paused" if r < 0.85 else "cancelled")
+        nxt = None
+        if status != "cancelled":
+            cur = start
+            while cur <= today:
+                cur += datetime.timedelta(days=freq)
+            nxt = cur.isoformat()
+        subs.append((sid, mid, p, freq, start.isoformat(), nxt, status))
+    conn.executemany("INSERT INTO autoship_subscriptions VALUES (?,?,?,?,?,?,?)", subs)
+    conn.commit()
+    conn.close()
+
+
+def open_readonly(path):
+    return sqlite3.connect("file:%s?mode=ro" % os.path.abspath(path), uri=True)
+
+
+# --------------------------------------------------------------------------- guard and compare
+
+_FORBIDDEN = re.compile(
+    r"\b(insert|update|delete|drop|alter|create|attach|detach|pragma|vacuum|reindex|truncate)\b", re.I
+)
+
+
+def _skeleton(sql):
+    """SQL with comments and quoted text blanked out, so keyword checks see only code."""
+    out = []
+    i, n = 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c in "'\"`":
+            j = i + 1
+            while j < n:
+                if sql[j] == c:
+                    if j + 1 < n and sql[j + 1] == c:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            out.append(" ")
+            i = j + 1
+        elif c == "[":
+            j = sql.find("]", i)
+            out.append(" ")
+            i = n if j < 0 else j + 1
+        elif sql.startswith("--", i):
+            j = sql.find("\n", i)
+            out.append(" ")
+            i = n if j < 0 else j
+        elif sql.startswith("/*", i):
+            j = sql.find("*/", i + 2)
+            out.append(" ")
+            i = n if j < 0 else j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def check_readonly(sql):
+    """Return the SQL without trailing semicolons, or raise ValueError if it is not
+    a single SELECT/WITH statement."""
+    if not isinstance(sql, str) or not sql.strip():
+        raise ValueError("empty statement")
+    skel = _skeleton(sql).strip()
+    skel_core = skel.rstrip("; \t\r\n")
+    if ";" in skel_core:
+        raise ValueError("more than one statement")
+    first = re.match(r"[A-Za-z]+", skel_core)
+    if not first or first.group(0).lower() not in ("select", "with"):
+        raise ValueError("only SELECT or WITH statements are allowed")
+    if _FORBIDDEN.search(skel_core):
+        raise ValueError("statement contains a write or admin keyword")
+    cut = len(sql.rstrip())
+    while cut > 0 and sql[cut - 1] in "; \t\r\n":
+        cut -= 1
+    return sql[:cut].strip()
+
+
+def run_select(conn, sql, limit_s=QUERY_SECONDS, max_rows=MAX_ROWS):
+    """Run a guarded query with a time limit. Returns (columns, rows)."""
+    sql = check_readonly(sql)
+    deadline = time.monotonic() + limit_s
+    conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+    try:
+        cur = conn.execute(sql)
+        cols = [d[0] for d in (cur.description or [])]
+        rows = cur.fetchmany(max_rows + 1)
+    finally:
+        conn.set_progress_handler(None, 0)
+    if len(rows) > max_rows:
+        raise ValueError("result has more than %d rows" % max_rows)
+    return cols, [tuple(r) for r in rows]
+
+
+def _norm_value(v):
+    if isinstance(v, float):
+        v = round(v, 2)
+        if v == int(v):
+            return int(v)
+    return v
+
+
+def normalize_rows(rows):
+    return [tuple(_norm_value(v) for v in r) for r in rows]
+
+
+_ORDER_WORDS = re.compile(r"\b(order(?:ed|ing)?|sort(?:ed)?|ascending|descending|asc|desc)\b", re.I)
+
+
+def wants_order(question):
+    return bool(_ORDER_WORDS.search(question or ""))
+
+
+def rows_match(a, b, ordered):
+    a, b = normalize_rows(a), normalize_rows(b)
+    if ordered:
+        return a == b
+    return sorted(a, key=repr) == sorted(b, key=repr)
+
+
+# --------------------------------------------------------------------------- prompts
+
+TOPICS = [
+    "inner join", "left join", "anti-join (rows with no match)", "GROUP BY with HAVING",
+    "subquery", "CTE", "ROW_NUMBER", "RANK", "running total with a window function",
+    "LAG", "NULL handling", "date logic", "self-join on referrals",
+]
+
+
+def batch_messages(n, batch_index, avoid):
+    topics = [TOPICS[(batch_index * 3 + k) % len(TOPICS)] for k in range(3)]
+    mix = "2 easy, 2 medium, 1 hard" if batch_index % 2 == 0 else "1 easy, 2 medium, 2 hard"
+    avoid_text = ""
+    if avoid:
+        avoid_text = "\nDo not repeat or closely mimic these earlier questions:\n" + "\n".join(
+            "- " + q[:140] for q in avoid[-25:]
+        )
+    system = "You write SQL interview questions with exact answers. Reply with JSON only, no commentary."
+    user = (
+        "SQLite database for a company that sells wellness products through memberships:\n\n%s\n"
+        "Treat today as %s. Never call date('now') or other clock functions.\n\n"
+        "Write %d interview-style SQL questions. Focus topics for this batch: %s. "
+        "Difficulty mix: %s.\n"
+        "Rules:\n"
+        "- Every question must have exactly one correct result set. Name the exact output columns "
+        "and, when order matters, the exact ordering with tie-breakers. Say 'order the results by' "
+        "only when order matters.\n"
+        "- Prefer questions returning between 1 and 50 rows.\n"
+        "- answer_sql must be one SELECT or WITH statement that runs on SQLite, using standard SQL "
+        "where possible.\n"
+        "%s\n"
+        "Return a JSON array of %d objects with keys: question, topic, "
+        "difficulty (easy|medium|hard), answer_sql."
+        % (SCHEMA, TODAY, n, ", ".join(topics), mix, avoid_text, n)
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def answer_messages(question):
+    system = "You are a SQL expert. Reply with a single SQLite SELECT or WITH query in a ```sql block and nothing else."
+    user = (
+        "SQLite schema:\n\n%s\nTreat today as %s; do not use clock functions.\n\n"
+        "Question: %s\n\nWrite the query." % (SCHEMA, TODAY, question)
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+_SQL_FENCE = re.compile(r"```(?:sql|sqlite)?[ \t]*\n?(.*?)```", re.S | re.I)
+
+
+def extract_sql(text):
+    text = nslib.strip_think(text)
+    m = _SQL_FENCE.search(text)
+    if m:
+        return m.group(1).strip()
+    if "```" in text:  # unterminated fence
+        text = re.sub(r"```[A-Za-z]*", "", text)
+    return text.strip()
+
+
+# --------------------------------------------------------------------------- loop
+
+def clean_item(raw):
+    if not isinstance(raw, dict):
+        return None
+    q, sql = raw.get("question"), raw.get("answer_sql")
+    if not isinstance(q, str) or len(q.strip()) < 10 or not isinstance(sql, str) or not sql.strip():
+        return None
+    diff = str(raw.get("difficulty", "")).strip().lower()
+    if diff not in DIFFICULTIES:
+        diff = "medium"
+    topic = str(raw.get("topic", "") or "general").strip()[:60]
+    return {"question": q.strip(), "topic": topic, "difficulty": diff, "sql": sql.strip()}
+
+
+def verify_item(conn, item):
+    """Returns (columns, rows) of the verified answer, or None."""
+    try:
+        cols, rows = run_select(conn, item["sql"])
+    except (sqlite3.Error, ValueError) as e:
+        nslib.log("  drop: first answer failed: %s" % e)
+        return None
+    if not rows:
+        nslib.log("  drop: empty result")
+        return None
+    try:
+        text = nslib.chat(answer_messages(item["question"]), temperature=0.1, max_tokens=700)
+        cols2, rows2 = run_select(conn, extract_sql(text))
+    except (sqlite3.Error, ValueError, RuntimeError, OSError) as e:
+        nslib.log("  drop: second answer failed: %s" % e)
+        return None
+    if not rows_match(rows, rows2, wants_order(item["question"])):
+        nslib.log("  drop: answers disagree")
+        return None
+    return cols, rows
+
+
+def _norm_q(q):
+    return re.sub(r"\s+", " ", q.lower()).strip()
+
+
+def run_drills(out_dir, target=40, max_batches=30, deadline=None, seed=42):
+    """Returns (verified_items, generated_count)."""
+    db_path = os.path.join(out_dir, "drills.db")
+    build_db(db_path, seed)
+    conn = open_readonly(db_path)
+    verified, generated = [], 0
+    seen, asked = set(), []
+    failures = 0
+    try:
+        for b in range(max_batches):
+            if len(verified) >= target:
+                break
+            if deadline is not None and time.monotonic() > deadline:
+                nslib.log("deadline reached, stopping")
+                break
+            nslib.log("batch %d/%d, %d verified" % (b + 1, max_batches, len(verified)))
+            try:
+                text = nslib.chat(batch_messages(5, b, asked), temperature=0.7, max_tokens=3500)
+            except Exception as e:  # server hiccup: try the next batch
+                failures += 1
+                nslib.log("batch failed: %s" % e)
+                if failures >= 5:
+                    break
+                continue
+            failures = 0
+            for raw in nslib.extract_items(text, "question"):
+                if len(verified) >= target:
+                    break
+                generated += 1
+                item = clean_item(raw)
+                if item is None:
+                    continue
+                key = _norm_q(item["question"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                asked.append(item["question"])
+                got = verify_item(conn, item)
+                if got is None:
+                    continue
+                item["cols"], item["rows"] = got[0], normalize_rows(got[1])[:5]
+                verified.append(item)
+    finally:
+        conn.close()
+    return verified, generated
+
+
+# --------------------------------------------------------------------------- output
+
+def _cell(v):
+    if v is None:
+        return "NULL"
+    return str(v).replace("|", "\\|").replace("\n", " ")
+
+
+def _table(cols, rows):
+    lines = ["| " + " | ".join(_cell(c) for c in cols) + " |", "|" + "---|" * len(cols)]
+    for r in rows:
+        lines.append("| " + " | ".join(_cell(v) for v in r) + " |")
+    return "\n".join(lines)
+
+
+def write_outputs(out_dir, verified, generated):
+    ordered = sorted(verified, key=lambda it: DIFFICULTIES.index(it["difficulty"]))  # stable
+    q = ["# SQL drills", "", "Run these against `drills.db` (SQLite). Treat today as %s." % TODAY, "",
+         "## Schema", "", "```sql", SCHEMA.rstrip(), "```", ""]
+    a = ["# SQL drill answers", ""]
+    num = 0
+    current = None
+    for it in ordered:
+        if it["difficulty"] != current:
+            current = it["difficulty"]
+            q += ["## " + current.capitalize(), ""]
+            a += ["## " + current.capitalize(), ""]
+        num += 1
+        q += ["### %d. %s (%s)" % (num, it["topic"], it["difficulty"]), "", it["question"], ""]
+        a += ["### %d. %s (%s)" % (num, it["topic"], it["difficulty"]), "", it["question"], "",
+              "```sql", it["sql"], "```", "", "First rows:", "", _table(it["cols"], it["rows"]), ""]
+    with open(os.path.join(out_dir, "questions.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(q))
+    with open(os.path.join(out_dir, "answers.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(a))
+    n = len(verified)
+    nslib.write_summary(out_dir, ["%d verified SQL drills (%d generated, %d dropped)" % (n, generated, generated - n)])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Generate and verify SQL interview drills. Needs NS_LLM_BASE, NS_MODEL and NS_OUT in the environment."
+    )
+    ap.add_argument("--smoke", action="store_true", help="quick test: 5 verified items or 3 batches")
+    ap.add_argument("--target", type=int, help="verified items to collect (default 40)")
+    ap.add_argument("--max-batches", type=int, help="batches to try (default 30)")
+    args = ap.parse_args(argv)
+
+    out = os.environ.get("NS_OUT")
+    if not out:
+        print("NS_OUT is not set", file=sys.stderr)
+        return 2
+    os.makedirs(out, exist_ok=True)
+    target = args.target or (5 if args.smoke else 40)
+    batches = args.max_batches or (3 if args.smoke else 30)
+    deadline = nslib.soft_deadline(os.environ.get("NS_JOB_DIR", HERE))
+    verified, generated = run_drills(out, target, batches, deadline)
+    write_outputs(out, verified, generated)
+    return 0 if verified else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

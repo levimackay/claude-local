@@ -1,5 +1,5 @@
 #!/usr/bin/env zsh
-# Populate ~/.claude-local from ~/.claude, curated for a 64k-context local
+# Populate ~/.claude-local from ~/.claude, curated for a 128k-context local
 # model. Idempotent: safe to re-run any time ~/.claude changes.
 #
 # Never touches ~/.claude, ~/.claude.json, or the keychain -- read-only on
@@ -61,7 +61,7 @@ cat >> "$DST/CLAUDE.md" <<'EOF'
 This session is running on a local model (Qwen3.6-35B-A3B via llama-server
 on the gaming PC), not the hosted Claude API. Two things follow from that:
 
-- The context window is 64k tokens, far smaller than normal. Keep answers
+- The context window is 128k tokens, smaller than normal. Keep answers
   short. Prefer `grep`/targeted `Read` with line ranges over reading whole
   files. Avoid re-reading files you already have the contents of. Summarize
   instead of quoting large blocks back.

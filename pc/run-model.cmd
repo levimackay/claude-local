@@ -9,11 +9,11 @@ REM Usage:
 REM   run-model.cmd "C:\llama\models\some-model.gguf" some-alias
 REM
 REM Env overrides (all optional):
-REM   N_CPU_MOE   default 20      passed to --n-cpu-moe
+REM   N_CPU_MOE   default 16      passed to --n-cpu-moe
 REM   CTX         default 65536   passed to -c
 REM   HOST        default 100.68.16.117
 REM   PORT        default 8080
-REM   LLAMA_BIN   default C:\llama\bin\llama-server.exe
+REM   LLAMA_BIN   default C:\llama\bin-b12383\llama-server.exe (C:\llama\bin is the Aug build, kept for rollback)
 REM   LOG_FILE    default C:\llama\logs\server.log
 REM   EXTRA_ARGS  default (empty) appended verbatim to the llama-server
 REM               command line, e.g. for one-off tuning flags without
@@ -33,18 +33,18 @@ if "%ALIAS%"=="" (
   exit /b 1
 )
 
-if not defined N_CPU_MOE set "N_CPU_MOE=15"
+if not defined N_CPU_MOE set "N_CPU_MOE=16"
 if not defined CTX set "CTX=65536"
 if not defined HOST set "HOST=100.68.16.117"
 if not defined PORT set "PORT=8080"
-if not defined LLAMA_BIN set "LLAMA_BIN=C:\llama\bin\llama-server.exe"
+if not defined LLAMA_BIN set "LLAMA_BIN=C:\llama\bin-b12383\llama-server.exe"
 if not defined LOG_FILE set "LOG_FILE=C:\llama\logs\server.log"
 if not defined THINKING set "THINKING=0"
 REM Qwen3.6 thinks before every answer unless the chat template is told not
 REM to. Thinking costs tokens and latency on every tool call, so it is off by
 REM default; set THINKING=1 to compare.
-set "THINK_ARGS=--chat-template-kwargs {\"enable_thinking\":false}"
-if "%THINKING%"=="1" set "THINK_ARGS="
+set "THINK_ARGS=--reasoning off"
+if "%THINKING%"=="1" set "THINK_ARGS=--reasoning on"
 if not defined EXTRA_ARGS set "EXTRA_ARGS="
 
 if not exist "%MODEL_PATH%" (
@@ -91,7 +91,7 @@ if defined EXTRA_ARGS echo Extra args:
   --alias %ALIAS% ^
   -ngl 99 --n-cpu-moe %N_CPU_MOE% ^
   --flash-attn on --cache-type-k q8_0 --cache-type-v q8_0 ^
-  -c %CTX% --jinja --load-mode none -ub 1024 ^
+  -c %CTX% --jinja -b 2048 -ub 2048 ^
   --host %HOST% --port %PORT% ^
   --metrics -np 1 %THINK_ARGS% %EXTRA_ARGS% >> "%LOG_FILE%" 2>&1
 

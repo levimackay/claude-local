@@ -17,7 +17,7 @@
 #                       ollama default http://100.68.16.117:11434
 #   LOCAL_AGENT_MODEL  llama default qwen3.6-coder
 #                       ollama default gpt-oss-cc:20b
-#   LOCAL_AGENT_CTX    llama default 65536
+#   LOCAL_AGENT_CTX    llama default 131072
 #                       ollama default 98304
 #
 # router backend has no LOCAL_AGENT_URL/MODEL/CTX overrides of its own --
@@ -43,7 +43,7 @@ case "$BACKEND" in
 llama)
   URL="${LOCAL_AGENT_URL:-http://100.68.16.117:8080}"
   MODEL="${LOCAL_AGENT_MODEL:-qwen3.6-coder}"
-  CTX="${LOCAL_AGENT_CTX:-65536}"
+  CTX="${LOCAL_AGENT_CTX:-131072}"
 
   HEALTH_BODY=$(mktemp)
   HTTP_CODE=$(curl -s -m 5 -o "$HEALTH_BODY" -w '%{http_code}' "${URL}/health")
@@ -190,11 +190,11 @@ router)
   export ANTHROPIC_DEFAULT_OPUS_MODEL="$MODEL"
   unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN
 
-  # Fixed at the llama backend's derived value (65536 ctx - 10000 headroom).
-  # The router fronts two different context windows (65536 primary, 32768
+  # Fixed at the llama backend's derived value (131072 ctx - 10000 headroom).
+  # The router fronts two different context windows (131072 primary, 32768
   # small-model), so there's no single CTX to derive this from here; reuse
   # the llama path's number directly, per design.
-  export CLAUDE_CODE_MAX_CONTEXT_TOKENS=55536
+  export CLAUDE_CODE_MAX_CONTEXT_TOKENS=121072
   export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192
 
   # See docs/thinking.md -- same client-side switch as the llama backend,

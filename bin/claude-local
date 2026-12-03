@@ -37,7 +37,7 @@
 #                  flip per request. See docs/thinking.md for why. This
 #                  prints a reminder rather than silently no-op'ing.
 
-BACKEND="${LOCAL_AGENT_BACKEND:-router}"
+BACKEND="${LOCAL_AGENT_BACKEND:-llama}"
 
 case "$BACKEND" in
 llama)

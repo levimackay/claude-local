@@ -55,7 +55,9 @@ if (-not (Test-Path -LiteralPath $ScriptPath)) {
   Write-Warning "$ScriptPath does not exist yet. Registering the task anyway -- it will fail at logon until install-llama.ps1 has run and the script is in place."
 }
 
-$action = New-ScheduledTaskAction -Execute $ScriptPath -WorkingDirectory (Split-Path $ScriptPath -Parent)
+# conhost --headless keeps the console window off the desktop when the task
+# is started remotely while someone is using the PC.
+$action = New-ScheduledTaskAction -Execute "$env:WINDIR\System32\conhost.exe" -Argument "--headless cmd.exe /c $ScriptPath" -WorkingDirectory (Split-Path $ScriptPath -Parent)
 $trigger = $null
 if ($AtLogon) { $trigger = New-ScheduledTaskTrigger -AtLogOn }
 $settings = New-ScheduledTaskSettingsSet `
